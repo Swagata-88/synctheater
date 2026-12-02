@@ -170,7 +170,7 @@ describe('VideoPlayer Broadcast Classification Integration', () => {
     capturedEvents = null;
 
     (window as any).YT = {
-      Player: vi.fn((_elId: string, opts: any) => {
+      Player: vi.fn(function (_elId: string, opts: any) {
         capturedEvents = opts.events;
         return mockPlayerInstance;
       }),

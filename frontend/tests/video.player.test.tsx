@@ -84,7 +84,7 @@ describe('VideoPlayer LIVE Initialization & VOD Drift Isolation', () => {
     capturedEvents = null;
 
     (window as any).YT = {
-      Player: vi.fn((_elId: string, opts: any) => {
+      Player: vi.fn(function (_elId: string, opts: any) {
         capturedEvents = opts.events;
         return mockPlayerInstance;
       }),
@@ -213,7 +213,7 @@ describe('VideoPlayer Bounded LIVE Stall Recovery & Manual Reconnect', () => {
     capturedEvents = null;
 
     (window as any).YT = {
-      Player: vi.fn((_elId: string, opts: any) => {
+      Player: vi.fn(function (_elId: string, opts: any) {
         capturedEvents = opts.events;
         return mockPlayerInstance;
       }),
@@ -383,7 +383,7 @@ describe('VideoPlayer Phase 16.4.6 Sampling, Readiness & Reconnect Hardening', (
     players = [];
 
     (window as any).YT = {
-      Player: vi.fn((_elId: string, opts: any) => {
+      Player: vi.fn(function (_elId: string, opts: any) {
         const instance = {
           seekTo: vi.fn(),
           playVideo: vi.fn(),
