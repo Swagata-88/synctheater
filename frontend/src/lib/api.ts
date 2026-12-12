@@ -283,3 +283,70 @@ export async function fetchMyWatchHistory(page = 1, limit = 10) {
 export async function fetchSessionDetails(sessionId: string) {
   return apiRequest<SessionDetailsResponse>(`/api/history/${encodeURIComponent(sessionId)}`);
 }
+
+// Google Drive OAuth API helpers (Phase 17.5.1)
+export interface GoogleDriveConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  scope?: string;
+}
+
+export async function fetchGoogleDriveStatus(): Promise<GoogleDriveConnectionStatus> {
+  return apiRequest<GoogleDriveConnectionStatus>('/api/auth/google-drive/status');
+}
+
+export async function connectGoogleDrive(): Promise<{ authorizationUrl: string }> {
+  return apiRequest<{ authorizationUrl: string }>('/api/auth/google-drive/connect', {
+    method: 'POST',
+  });
+}
+
+export async function disconnectGoogleDrive(): Promise<{ disconnected: boolean }> {
+  return apiRequest<{ disconnected: boolean }>('/api/auth/google-drive/disconnect', {
+    method: 'POST',
+  });
+}
+
+// Google Drive Picker & File Validation helpers (Phase 17.5.2)
+export interface ValidatedDriveVideoFile {
+  valid: boolean;
+  fileId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  shareUrl: string;
+}
+
+export async function fetchGoogleDrivePickerToken(): Promise<{ accessToken: string }> {
+  return apiRequest<{ accessToken: string }>('/api/auth/google-drive/picker-token');
+}
+
+export async function validateGoogleDriveFile(fileId: string): Promise<ValidatedDriveVideoFile> {
+  return apiRequest<ValidatedDriveVideoFile>('/api/video/drive/validate', {
+    method: 'POST',
+    body: JSON.stringify({ fileId }),
+  });
+}
+
+// Google Drive Scoped Playback Token & Stream URL helpers (Phase 17.5.3 Stage 3)
+export interface DrivePlaybackTokenResponse {
+  mediaToken: string;
+  expiresInSeconds: number;
+}
+
+export async function fetchDrivePlaybackToken(
+  roomSlug: string,
+  fileId: string
+): Promise<DrivePlaybackTokenResponse> {
+  return apiRequest<DrivePlaybackTokenResponse>(
+    `/api/video/drive/${encodeURIComponent(roomSlug)}/${encodeURIComponent(fileId)}/playback-token`,
+    {
+      method: 'POST',
+    }
+  );
+}
+
+export function buildDriveStreamUrl(roomSlug: string, fileId: string, mediaToken: string): string {
+  const base = getApiBaseUrl();
+  return `${base}/api/video/drive/${encodeURIComponent(roomSlug)}/${encodeURIComponent(fileId)}?mt=${encodeURIComponent(mediaToken)}`;
+}

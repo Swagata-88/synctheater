@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '../../context/AuthContext';
 import { Navbar } from '../../components/Navbar';
+import { GoogleDriveConnectionCard } from '../../components/settings/GoogleDriveConnectionCard';
 import { Settings, Sparkles, Volume2, Save } from 'lucide-react';
 
 export default function SettingsPage() {
@@ -164,6 +165,8 @@ export default function SettingsPage() {
             </div>
           </form>
         </div>
+
+        <GoogleDriveConnectionCard isAuthenticated={Boolean(user)} />
       </main>
     </div>
   );

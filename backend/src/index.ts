@@ -8,6 +8,8 @@ import { authRouter } from './modules/auth/auth.controller';
 import { usersRouter } from './modules/users/users.controller';
 import { roomsRouter } from './modules/rooms/rooms.controller';
 import { videoRouter } from './modules/video/video.controller';
+import { redactMediaTokenFromUrl } from './modules/video/drive.crypto';
+import { driveOAuthRouter } from './modules/video/drive.oauth.controller';
 import { livekitRouter } from './modules/livekit/livekit.controller';
 import { historyRouter } from './modules/history/history.controller';
 import { registerSocketGateway } from './realtime/socket.gateway';
@@ -72,6 +74,7 @@ app.get('/api/health', (req, res) => {
 
 // Mount modular REST APIs
 app.use('/api/auth', authRouter);
+app.use('/api/auth/google-drive', driveOAuthRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/rooms', roomsRouter);
 app.use('/api/video', videoRouter);
@@ -93,8 +96,14 @@ registerSocketGateway(io);
 
 // Global Error Handler
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error('[Global Error]', err);
-  res.status(500).json({ error: err.message || 'Internal server error.' });
+  const safePath = redactMediaTokenFromUrl(req.originalUrl || req.url || '');
+  const safeMessage = redactMediaTokenFromUrl(err?.message || 'Internal server error.');
+  console.error('[Global Error]', { method: req.method, path: safePath, message: safeMessage });
+  if (res.headersSent) {
+    return next(err);
+  }
+  const statusCode = typeof err?.status === 'number' ? err.status : 500;
+  res.status(statusCode).json({ error: statusCode === 500 && config.env === 'production' ? 'Internal server error.' : safeMessage });
 });
 
 async function seedInitialData() {
@@ -147,28 +156,141 @@ async function seedInitialData() {
   }
 }
 
+export interface GracefulShutdownDeps {
+  httpServer: Pick<http.Server, 'listening' | 'close'>;
+  socketServer: Pick<SocketIOServer, 'close'>;
+  closeDatabase: () => Promise<void>;
+  timeoutMs?: number;
+  onExit?: (code: number) => void;
+}
+
+export function createGracefulShutdown(deps: GracefulShutdownDeps) {
+  let shutdownPromise: Promise<void> | null = null;
+  const timeoutMs = deps.timeoutMs ?? config.shutdown.timeoutMs;
+  const onExit = deps.onExit ?? ((code: number) => process.exit(code));
+
+  return function shutdown(signal: string): Promise<void> {
+    if (shutdownPromise) {
+      console.log(`[Shutdown] Ignoring duplicate ${signal}; shutdown already in progress.`);
+      return shutdownPromise;
+    }
+
+    console.log(`[Shutdown] Received ${signal}. Starting graceful shutdown...`);
+
+    shutdownPromise = (async () => {
+      let forceTimer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        forceTimer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`Graceful shutdown timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        forceTimer.unref?.();
+      });
+
+      const gracefulWork = (async () => {
+        // 1. Stop Socket.IO and reject new WebSocket connections
+        await new Promise<void>((resolve, reject) => {
+          try {
+            deps.socketServer.close((err?: Error) => {
+              // Socket.IO may pass ERR_SERVER_NOT_RUNNING if HTTP server was not listening
+              if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+                return reject(err);
+              }
+              resolve();
+            });
+          } catch (err) {
+            reject(err);
+          }
+        });
+
+        // 2. Stop accepting new HTTP requests and drain active connections
+        if (deps.httpServer.listening) {
+          await new Promise<void>((resolve, reject) => {
+            deps.httpServer.close((err?: Error) => {
+              if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+                return reject(err);
+              }
+              resolve();
+            });
+          });
+        }
+
+        // 3. Close PostgreSQL connection pool
+        await deps.closeDatabase();
+      })();
+
+      try {
+        await Promise.race([gracefulWork, timeoutPromise]);
+        if (forceTimer) clearTimeout(forceTimer);
+        console.log('[Shutdown] Graceful shutdown complete.');
+        onExit(0);
+      } catch (err: any) {
+        if (forceTimer) clearTimeout(forceTimer);
+        console.error('[Shutdown] Error during shutdown:', {
+          timedOut,
+          message: err?.message || String(err),
+        });
+        onExit(1);
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 async function startServer() {
   try {
     validateProductionConfig();
     await db.initialize();
     await seedInitialData();
 
-    server.listen(config.port, '0.0.0.0', () => {
-      console.log(`====================================================`);
-      console.log(`🍿 SYNCTHEATER Server running on port ${config.port}`);
-      console.log(`🚀 REST API Base: http://localhost:${config.port}/api`);
-      console.log(`⚡ WebSocket Gateway: ws://localhost:${config.port}`);
-      console.log(`====================================================`);
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(config.port, '0.0.0.0', () => {
+        console.log(`====================================================`);
+        console.log(`🍿 SYNCTHEATER Server running on port ${config.port}`);
+        console.log(`🚀 REST API Base: http://localhost:${config.port}/api`);
+        console.log(`⚡ WebSocket Gateway: ws://localhost:${config.port}`);
+        console.log(`====================================================`);
+      });
     });
   } catch (err) {
     console.error('Failed to start server:', err);
+    await db.close().catch((closeErr) => {
+      console.error('[Startup] Failed to close database pool during startup cleanup:', {
+        message: closeErr?.message || String(closeErr),
+      });
+    });
     process.exit(1);
   }
 }
 
+const shutdown = createGracefulShutdown({
+  httpServer: server,
+  socketServer: io,
+  closeDatabase: () => db.close(),
+});
+
 // Start if executed directly
 if (require.main === module) {
-  startServer();
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  void startServer();
 }
 
-export { app, server, io, startServer };
+export { app, server, io, startServer, shutdown };

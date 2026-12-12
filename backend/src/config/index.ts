@@ -1,9 +1,18 @@
 import dotenv from 'dotenv';
 import path from 'path';
 
-// Load .env from backend directory or root directory
-dotenv.config({ path: path.resolve(process.cwd(), '.env') });
-dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
+// Load .env from backend directory or root directory (skipped under Vitest so tests stay isolated from developer-local .env)
+if (!process.env.VITEST) {
+  dotenv.config({ path: path.resolve(process.cwd(), '.env') });
+  dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
+}
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number, min = 100): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return parsed;
+}
 
 export const config = {
   env: process.env.NODE_ENV || 'development',
@@ -18,6 +27,17 @@ export const config = {
   },
   database: {
     url: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/synctheater',
+    connectionTimeoutMillis: parsePositiveIntEnv(process.env.PG_CONNECTION_TIMEOUT_MS, 3000, 500),
+    statementTimeoutMillis: parsePositiveIntEnv(process.env.PG_STATEMENT_TIMEOUT_MS, 15000, 1000),
+    idleInTransactionSessionTimeoutMillis: parsePositiveIntEnv(
+      process.env.PG_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+      30000,
+      1000
+    ),
+    queryTimeoutMillis: parsePositiveIntEnv(process.env.PG_QUERY_TIMEOUT_MS, 15000, 1000),
+  },
+  shutdown: {
+    timeoutMs: parsePositiveIntEnv(process.env.SHUTDOWN_TIMEOUT_MS, 10000, 500),
   },
   redis: {
     url: process.env.REDIS_URL || 'redis://localhost:6379',
@@ -36,7 +56,22 @@ export const config = {
     pass: process.env.SMTP_PASS || '',
     from: process.env.SMTP_FROM || 'SYNCTHEATER <noreply@synctheater.com>',
   },
+  googleDrive: {
+    clientId: process.env.GOOGLE_CLIENT_ID || '',
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+    redirectUri: process.env.GOOGLE_REDIRECT_URI || '',
+    tokenEncryptionKey: process.env.DRIVE_TOKEN_ENCRYPTION_KEY || '',
+    mediaTokenSecret: process.env.DRIVE_MEDIA_TOKEN_SECRET || '',
+  },
 };
+
+export function isGoogleDriveOAuthConfigured(): boolean {
+  const clientId = process.env.GOOGLE_CLIENT_ID || config.googleDrive.clientId;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET || config.googleDrive.clientSecret;
+  const redirectUri = process.env.GOOGLE_REDIRECT_URI || config.googleDrive.redirectUri;
+  const encryptionKey = process.env.DRIVE_TOKEN_ENCRYPTION_KEY || config.googleDrive.tokenEncryptionKey;
+  return Boolean(clientId && clientSecret && redirectUri && encryptionKey);
+}
 
 export function isSmtpConfigured(): boolean {
   return Boolean(config.smtp.host && config.smtp.user && config.smtp.pass);
@@ -134,6 +169,35 @@ export function validateProductionConfig(
     if (!currentSmtpFrom || !currentSmtpFrom.trim() || !currentSmtpFrom.includes('@')) {
       throw new Error(
         '[Security Exception] Fatal startup failure: In production (NODE_ENV=production), SMTP_FROM must be explicitly configured with a verified sender email address matching your SMTP provider domain.'
+      );
+    }
+
+    const driveEncKey = process.env.DRIVE_TOKEN_ENCRYPTION_KEY || config.googleDrive.tokenEncryptionKey;
+    const driveMediaSecret = process.env.DRIVE_MEDIA_TOKEN_SECRET || config.googleDrive.mediaTokenSecret;
+    if (isGoogleDriveOAuthConfigured() || (driveEncKey && driveEncKey.trim() !== '')) {
+      const trimmedKey = (driveEncKey || '').trim();
+      const isHex32 = /^[0-9a-fA-F]{64}$/.test(trimmedKey);
+      const isBase64_32 = Buffer.from(trimmedKey, 'base64').length === 32;
+      if (!isHex32 && !isBase64_32) {
+        throw new Error(
+          '[Security Exception] Fatal startup failure: DRIVE_TOKEN_ENCRYPTION_KEY must be a 32-byte key (64 hex characters or 32-byte base64).'
+        );
+      }
+
+      const trimmedMediaSecret = (driveMediaSecret || '').trim();
+      if (!trimmedMediaSecret || trimmedMediaSecret.length < 32) {
+        throw new Error(
+          '[Security Exception] Fatal startup failure: DRIVE_MEDIA_TOKEN_SECRET must be explicitly configured (at least 32 characters) when Google Drive OAuth is enabled.'
+        );
+      }
+      if (trimmedMediaSecret === trimmedKey || trimmedMediaSecret === currentSecret.trim()) {
+        throw new Error(
+          '[Security Exception] Fatal startup failure: DRIVE_MEDIA_TOKEN_SECRET must be distinct from DRIVE_TOKEN_ENCRYPTION_KEY and JWT_SECRET.'
+        );
+      }
+    } else if (driveMediaSecret && driveMediaSecret.trim() !== '' && driveMediaSecret.trim().length < 32) {
+      throw new Error(
+        '[Security Exception] Fatal startup failure: DRIVE_MEDIA_TOKEN_SECRET must be at least 32 characters long.'
       );
     }
   }
