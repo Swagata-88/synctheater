@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import { app } from '../src/index';
 import { db } from '../src/database';
@@ -338,6 +338,94 @@ describe('Private Rooms & Secure Invitation System', () => {
       expect(initialRoomState.participants.some((p: any) => p.userId === guestUser.id)).toBe(true);
 
       clientSocket.disconnect();
+    });
+
+    it('rejects expired, revoked, exhausted, and wrong-room invitations on JOIN_ROOM and never logs raw tokens', async () => {
+      const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+      const room = await roomsService.createRoom({
+        name: 'Strict Invite Room',
+        ownerId: ownerUser.id,
+      });
+      const otherRoom = await roomsService.createRoom({
+        name: 'Other Private Room',
+        ownerId: ownerUser.id,
+      });
+
+      const expiredInv = await db.createInvitation({
+        roomId: room.id,
+        token: `expired-tok-${Date.now()}`,
+        createdBy: ownerUser.id,
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+      const revokedInv = await roomsService.createInvitation(room.slug, ownerUser.id);
+      await roomsService.revokeInvitation(room.slug, ownerUser.id, revokedInv.token);
+      const maxOneInv = await roomsService.createInvitation(room.slug, ownerUser.id, { maxUses: 1 });
+      const wrongRoomInv = await roomsService.createInvitation(otherRoom.slug, ownerUser.id);
+
+      const joinWithToken = (tokenStr: string, invite?: string) =>
+        new Promise<any>((resolve) => {
+          const s = ClientIO(`http://localhost:${serverPort}`, {
+            auth: { token: tokenStr },
+            transports: ['websocket'],
+          });
+          s.on('connect', () => s.emit('JOIN_ROOM', { roomSlug: room.slug, inviteToken: invite }));
+          s.on('ERROR', (e) => {
+            s.disconnect();
+            resolve({ ok: false, error: e });
+          });
+          s.on('INITIAL_ROOM_STATE', (d) => {
+            s.disconnect();
+            resolve({ ok: true, data: d });
+          });
+        });
+
+      const expiredRes = await joinWithToken(guestToken, expiredInv.token);
+      expect(expiredRes.ok).toBe(false);
+      expect(expiredRes.error.code).toBe('INVITE_EXPIRED');
+
+      const revokedRes = await joinWithToken(guestToken, revokedInv.token);
+      expect(revokedRes.ok).toBe(false);
+      expect(revokedRes.error.code).toBe('INVITE_REVOKED');
+
+      const wrongRes = await joinWithToken(guestToken, wrongRoomInv.token);
+      expect(wrongRes.ok).toBe(false);
+      expect(wrongRes.error.code).toBe('INVALID_INVITE');
+
+      // Exhaust maxUses=1 with guestUser
+      const okGuest = await joinWithToken(guestToken, maxOneInv.token);
+      expect(okGuest.ok).toBe(true);
+
+      // Existing participant can reconnect without supplying inviteToken
+      const reconnectGuest = await new Promise<any>((resolve) => {
+        const s = ClientIO(`http://localhost:${serverPort}`, {
+          auth: { token: guestToken },
+          transports: ['websocket'],
+        });
+        s.on('connect', () => s.emit('RECONNECT_ROOM', { roomSlug: room.slug }));
+        s.on('INITIAL_ROOM_STATE', (d) => {
+          s.disconnect();
+          resolve({ ok: true, data: d });
+        });
+        s.on('ERROR', (e) => {
+          s.disconnect();
+          resolve({ ok: false, error: e });
+        });
+      });
+      expect(reconnectGuest.ok).toBe(true);
+
+      // Third user cannot reuse exhausted maxUses=1 invitation
+      const exhaustedRes = await joinWithToken(thirdToken, maxOneInv.token);
+      expect(exhaustedRes.ok).toBe(false);
+      expect(exhaustedRes.error.code).toBe('INVITE_MAX_USES');
+
+      // Raw invitation tokens must never appear in [RoomAuth] diagnostic logs
+      const logs = JSON.stringify(infoSpy.mock.calls);
+      expect(logs).toContain('[RoomAuth]');
+      expect(logs).not.toContain(expiredInv.token);
+      expect(logs).not.toContain(revokedInv.token);
+      expect(logs).not.toContain(maxOneInv.token);
+      expect(logs).not.toContain(wrongRoomInv.token);
+      infoSpy.mockRestore();
     });
   });
 });

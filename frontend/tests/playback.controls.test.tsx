@@ -112,7 +112,7 @@ describe('PlaybackControls Component', () => {
           playbackRate={1}
           isOwnerOrMod={true}
           theaterSetting="classic"
-          inviteUrl="https://synctheater.com/room/sci-fi-party"
+          inviteUrl="https://synctheater.com/room/sci-fi-party?invite=tok-scifi"
           onPlay={() => {}}
           onPause={() => {}}
           onSeek={() => {}}
@@ -129,7 +129,7 @@ describe('PlaybackControls Component', () => {
       fireEvent.click(inviteBtn);
 
       await waitFor(() => {
-        expect(writeTextMock).toHaveBeenCalledWith('https://synctheater.com/room/sci-fi-party');
+        expect(writeTextMock).toHaveBeenCalledWith('https://synctheater.com/room/sci-fi-party?invite=tok-scifi');
         expect(screen.getByTestId('invite-btn').textContent).toContain('Copied Link!');
       });
 
@@ -156,7 +156,7 @@ describe('PlaybackControls Component', () => {
           playbackRate={1}
           isOwnerOrMod={true}
           theaterSetting="classic"
-          inviteUrl="https://synctheater.com/room/android-test"
+          inviteUrl="https://synctheater.com/room/android-test?invite=tok-android"
           onPlay={() => {}}
           onPause={() => {}}
           onSeek={() => {}}
@@ -176,7 +176,7 @@ describe('PlaybackControls Component', () => {
       await waitFor(() => {
         expect(screen.getByRole('dialog')).toBeDefined();
         const input = screen.getByTestId('manual-invite-input') as HTMLInputElement;
-        expect(input.value).toBe('https://synctheater.com/room/android-test');
+        expect(input.value).toBe('https://synctheater.com/room/android-test?invite=tok-android');
       });
 
       // The main button does NOT show "Copied Link!" because copy failed
@@ -204,7 +204,7 @@ describe('PlaybackControls Component', () => {
           playbackRate={1}
           isOwnerOrMod={true}
           theaterSetting="classic"
-          inviteUrl="https://synctheater.com/room/permission-rejection"
+          inviteUrl="https://synctheater.com/room/permission-rejection?invite=tok-perm"
           onPlay={() => {}}
           onPause={() => {}}
           onSeek={() => {}}
@@ -221,7 +221,7 @@ describe('PlaybackControls Component', () => {
       await waitFor(() => {
         expect(screen.getByRole('dialog')).toBeDefined();
         const input = screen.getByTestId('manual-invite-input') as HTMLInputElement;
-        expect(input.value).toBe('https://synctheater.com/room/permission-rejection');
+        expect(input.value).toBe('https://synctheater.com/room/permission-rejection?invite=tok-perm');
       });
     });
 
@@ -241,7 +241,7 @@ describe('PlaybackControls Component', () => {
           playbackRate={1}
           isOwnerOrMod={true}
           theaterSetting="classic"
-          inviteUrl="https://synctheater.com/room/modal-interaction"
+          inviteUrl="https://synctheater.com/room/modal-interaction?invite=tok-modal"
           onPlay={() => {}}
           onPause={() => {}}
           onSeek={() => {}}
@@ -283,7 +283,7 @@ describe('PlaybackControls Component', () => {
           playbackRate={1}
           isOwnerOrMod={true}
           theaterSetting="classic"
-          inviteUrl="https://synctheater.com/room/exec-command-success"
+          inviteUrl="https://synctheater.com/room/exec-command-success?invite=tok-exec"
           onPlay={() => {}}
           onPause={() => {}}
           onSeek={() => {}}
@@ -383,6 +383,114 @@ describe('PlaybackControls Component', () => {
       expect(container.querySelector('input[type="range"]')).not.toBeNull();
       expect(screen.getByText('00:45')).toBeDefined();
       expect(screen.getByText('03:00')).toBeDefined();
+    });
+  });
+
+  describe('Phase 17.5.4.4: Safe Invitation Link Sharing', () => {
+    it('disables invite button and shows loading text while invitation generation is pending', () => {
+      render(
+        <PlaybackControls
+          status="PAUSED"
+          currentTime={0}
+          duration={100}
+          playbackRate={1}
+          isOwnerOrMod={true}
+          theaterSetting="classic"
+          isLoadingInvite={true}
+          onPlay={() => {}}
+          onPause={() => {}}
+          onSeek={() => {}}
+          onEmergencyPause={() => {}}
+          onChangeVideoClick={() => {}}
+          onChangeRate={() => {}}
+          onChangeTheme={() => {}}
+        />
+      );
+
+      const btn = screen.getByTestId('invite-btn') as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+      expect(btn.textContent).toContain('Generating...');
+    });
+
+    it('never falls back to bare window.location.href and displays an error when invitation generation fails', async () => {
+      const writeTextMock = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: writeTextMock },
+        writable: true,
+        configurable: true,
+      });
+
+      const onEnsureInviteUrl = vi.fn().mockResolvedValue(null);
+
+      render(
+        <PlaybackControls
+          status="PAUSED"
+          currentTime={0}
+          duration={100}
+          playbackRate={1}
+          isOwnerOrMod={true}
+          theaterSetting="classic"
+          inviteUrl="https://synctheater.com/room/drive-test-xgp9z"
+          onEnsureInviteUrl={onEnsureInviteUrl}
+          onPlay={() => {}}
+          onPause={() => {}}
+          onSeek={() => {}}
+          onEmergencyPause={() => {}}
+          onChangeVideoClick={() => {}}
+          onChangeRate={() => {}}
+          onChangeTheme={() => {}}
+        />
+      );
+
+      fireEvent.click(screen.getByTestId('invite-btn'));
+
+      await waitFor(() => {
+        expect(onEnsureInviteUrl).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('invite-error').textContent).toContain(
+          'Unable to generate a valid invitation link.'
+        );
+      });
+      expect(writeTextMock).not.toHaveBeenCalled();
+    });
+
+    it('generates and copies a valid ?invite= URL when inviteUrl is initially missing', async () => {
+      const writeTextMock = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: writeTextMock },
+        writable: true,
+        configurable: true,
+      });
+
+      const onEnsureInviteUrl = vi
+        .fn()
+        .mockResolvedValue('http://localhost:3000/room/drive-test-xgp9z?invite=fresh-tok-999');
+
+      render(
+        <PlaybackControls
+          status="PAUSED"
+          currentTime={0}
+          duration={100}
+          playbackRate={1}
+          isOwnerOrMod={true}
+          theaterSetting="classic"
+          onEnsureInviteUrl={onEnsureInviteUrl}
+          onPlay={() => {}}
+          onPause={() => {}}
+          onSeek={() => {}}
+          onEmergencyPause={() => {}}
+          onChangeVideoClick={() => {}}
+          onChangeRate={() => {}}
+          onChangeTheme={() => {}}
+        />
+      );
+
+      fireEvent.click(screen.getByTestId('invite-btn'));
+
+      await waitFor(() => {
+        expect(writeTextMock).toHaveBeenCalledWith(
+          'http://localhost:3000/room/drive-test-xgp9z?invite=fresh-tok-999'
+        );
+      });
     });
   });
 });

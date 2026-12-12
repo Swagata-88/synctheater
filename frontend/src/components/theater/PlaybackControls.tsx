@@ -13,11 +13,12 @@ import {
   Minimize2,
 } from 'lucide-react';
 import { copyToClipboard } from '../../lib/clipboard';
-import { getAppUrl } from '../../lib/api';
 import { ManualInviteModal } from './ManualInviteModal';
-import { BroadcastStatus, PlaybackMode } from '../../types';
+import { BroadcastStatus, PlaybackMode, VideoProviderType } from '../../types';
 
 interface PlaybackControlsProps {
+  provider?: VideoProviderType;
+  isDriveSyncActive?: boolean;
   status: 'PLAYING' | 'PAUSED' | 'BUFFERING';
   playbackMode?: PlaybackMode;
   broadcastStatus?: BroadcastStatus;
@@ -27,6 +28,9 @@ interface PlaybackControlsProps {
   isOwnerOrMod: boolean;
   theaterSetting: 'classic' | 'cozy' | 'gaming' | 'minimal';
   inviteUrl?: string;
+  isLoadingInvite?: boolean;
+  inviteError?: string | null;
+  onEnsureInviteUrl?: () => Promise<string | null>;
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
   onPlay: () => void;
@@ -39,6 +43,8 @@ interface PlaybackControlsProps {
 }
 
 export function PlaybackControls({
+  provider = 'YOUTUBE',
+  isDriveSyncActive = false,
   status,
   playbackMode = 'VOD',
   broadcastStatus = 'UNKNOWN_UNVERIFIED',
@@ -48,6 +54,9 @@ export function PlaybackControls({
   isOwnerOrMod,
   theaterSetting,
   inviteUrl,
+  isLoadingInvite = false,
+  inviteError = null,
+  onEnsureInviteUrl,
   isFullscreen = false,
   onToggleFullscreen,
   onPlay,
@@ -62,8 +71,11 @@ export function PlaybackControls({
   const [showThemeMenu, setShowThemeMenu] = useState(false);
   const [showRateMenu, setShowRateMenu] = useState(false);
   const [showManualModal, setShowManualModal] = useState(false);
+  const [localInviteError, setLocalInviteError] = useState<string | null>(null);
+  const [resolvedManualUrl, setResolvedManualUrl] = useState<string>('');
 
   const isLiveMode = playbackMode === 'LIVE';
+  const isDrivePreview = provider === 'GOOGLE_DRIVE' && !isDriveSyncActive;
 
   const formatTime = (secs: number) => {
     if (isNaN(secs) || secs < 0) return '00:00';
@@ -72,18 +84,39 @@ export function PlaybackControls({
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  const getResolvedInviteUrl = () => {
-    if (inviteUrl) return inviteUrl;
-    if (typeof window !== 'undefined' && window.location) {
-      return window.location.href;
+  const hasValidInviteToken = (url?: string | null): url is string => {
+    if (!url || typeof url !== 'string') return false;
+    try {
+      const parsed = new URL(url, 'http://localhost');
+      const token = parsed.searchParams.get('invite');
+      return Boolean(token && token.trim().length > 0);
+    } catch {
+      return false;
     }
-    return getAppUrl();
+  };
+
+  const getResolvedInviteUrl = () => {
+    return hasValidInviteToken(inviteUrl) ? inviteUrl : '';
   };
 
   const handleShareLink = async () => {
-    const url = getResolvedInviteUrl();
-    if (!url) return;
+    if (isLoadingInvite) return;
+    setLocalInviteError(null);
 
+    let url = getResolvedInviteUrl();
+    if (!url && onEnsureInviteUrl) {
+      const generated = await onEnsureInviteUrl();
+      if (hasValidInviteToken(generated)) {
+        url = generated;
+      }
+    }
+
+    if (!url) {
+      setLocalInviteError(inviteError || 'Unable to generate a valid invitation link.');
+      return;
+    }
+
+    setResolvedManualUrl(url);
     try {
       const result = await copyToClipboard(url);
       if (result.success) {
@@ -101,8 +134,17 @@ export function PlaybackControls({
   return (
     <>
       <div className="w-full cinema-card p-4 border border-[#353535] shadow-2xl space-y-3">
-        {/* Top: Progress Scrubbing Bar (VOD) or LIVE Status Bar (LIVE) */}
-        {isLiveMode ? (
+        {/* Top: Progress Scrubbing Bar (VOD), LIVE Status Bar (LIVE), or Drive Unsynchronized Bar */}
+        {isDrivePreview ? (
+          <div className="flex items-center justify-between gap-3 py-1" data-testid="drive-unsync-bar">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#202020] border border-[#353535] text-[#F0D89F] text-xs font-semibold">
+              <span>Unsynchronized Preview</span>
+            </div>
+            <span className="text-[11px] font-mono text-[#777777]">
+              Google Drive iframe — host sync &amp; Emergency Pause unavailable
+            </span>
+          </div>
+        ) : isLiveMode ? (
           <div className="flex items-center justify-between gap-3 py-1" data-testid="live-status-bar">
             {broadcastStatus === 'ACTIVE_LIVE' ? (
               <div
@@ -168,7 +210,11 @@ export function PlaybackControls({
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           {/* Left Side: Play/Pause, Change Video */}
           <div className="flex items-center gap-2">
-            {isOwnerOrMod ? (
+            {isDrivePreview ? (
+              <div className="text-xs text-[#B9B9B9] px-3 py-2 bg-[#202020] rounded-xl border border-[#353535]">
+                Local Iframe Controls Only
+              </div>
+            ) : isOwnerOrMod ? (
               <button
                 title={status === 'PLAYING' ? 'Pause Video' : 'Play Video'}
                 onClick={status === 'PLAYING' ? onPause : onPlay}
@@ -196,8 +242,8 @@ export function PlaybackControls({
               </button>
             )}
 
-            {/* Speed Rate Dropdown (VOD only) */}
-            {!isLiveMode && (
+            {/* Speed Rate Dropdown (VOD only, not Drive preview) */}
+            {!isLiveMode && !isDrivePreview && (
               <div className="relative">
                 <button
                   onClick={() => setShowRateMenu(!showRateMenu)}
@@ -228,13 +274,18 @@ export function PlaybackControls({
             )}
           </div>
 
-          {/* Center: EMERGENCY PAUSE BUTTON (Accessible to ALL) */}
+          {/* Center: EMERGENCY PAUSE BUTTON (Disabled for uncontrollable Drive preview iframe) */}
           <div>
             <button
               onClick={onEmergencyPause}
+              disabled={isDrivePreview}
               data-testid="emergency-pause-btn"
-              title="Emergency Pause halts playback for everyone immediately"
-              className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-lg shadow-red-600/30 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+              title={
+                isDrivePreview
+                  ? 'Emergency Pause is unavailable for Google Drive preview iframes'
+                  : 'Emergency Pause halts playback for everyone immediately'
+              }
+              className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-lg shadow-red-600/30 transition-all hover:scale-105 active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:scale-100"
             >
               <AlertOctagon className="w-4 h-4" />
               <span>Emergency Pause</span>
@@ -280,11 +331,14 @@ export function PlaybackControls({
             {/* Share Invitation */}
             <button
               onClick={handleShareLink}
+              disabled={isLoadingInvite || (!hasValidInviteToken(inviteUrl) && !onEnsureInviteUrl)}
               data-testid="invite-btn"
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#202020] hover:bg-[#282828] text-[#FFFFFF] border border-[#353535] hover:border-[#D6B56D] transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#202020] hover:bg-[#282828] text-[#FFFFFF] border border-[#353535] hover:border-[#D6B56D] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Share2 className="w-3.5 h-3.5 text-[#D6B56D]" />
-              <span>{copiedToast ? 'Copied Link!' : 'Invite'}</span>
+              <span>
+                {isLoadingInvite ? 'Generating...' : copiedToast ? 'Copied Link!' : 'Invite'}
+              </span>
             </button>
 
             {/* Fullscreen Toggle (Independent for all participants) */}
@@ -304,13 +358,19 @@ export function PlaybackControls({
             </button>
           </div>
         </div>
+
+        {(localInviteError || inviteError) && (
+          <p data-testid="invite-error" className="text-xs text-red-400 text-right">
+            {localInviteError || inviteError}
+          </p>
+        )}
       </div>
 
       {/* Manual Copy Fallback Modal */}
       <ManualInviteModal
         isOpen={showManualModal}
         onClose={() => setShowManualModal(false)}
-        inviteUrl={getResolvedInviteUrl()}
+        inviteUrl={resolvedManualUrl || getResolvedInviteUrl()}
       />
     </>
   );

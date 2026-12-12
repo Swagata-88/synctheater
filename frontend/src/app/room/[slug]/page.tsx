@@ -47,6 +47,7 @@ function TheaterRoomContent() {
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const [showEndRoomModal, setShowEndRoomModal] = useState(false);
+  const [isDriveSyncActive, setIsDriveSyncActive] = useState(false);
   const [theaterTheme, setTheaterTheme] = useState<'classic' | 'cozy' | 'gaming' | 'minimal'>(
     (preferences?.theaterSetting as any) || 'classic'
   );
@@ -106,6 +107,9 @@ function TheaterRoomContent() {
     activeInviteUrl,
     invitationsList,
     inviteCopiedToast,
+    isLoadingInvite,
+    inviteError,
+    ensureInviteUrl,
     handleCopyInviteUrl,
     handleCreateNewInvitation,
     handleRevokeInvitation,
@@ -234,6 +238,7 @@ function TheaterRoomContent() {
 
             {/* Video Player */}
             <VideoPlayer
+              roomSlug={slug}
               provider={playbackState.provider}
               playbackMode={playbackState.playbackMode || 'VOD'}
               broadcastStatus={playbackState.broadcastStatus || 'UNKNOWN_UNVERIFIED'}
@@ -248,6 +253,7 @@ function TheaterRoomContent() {
               isEmergencyPaused={playbackState.isEmergencyPaused}
               fullscreenControllerRef={fullscreenControllerRef}
               onFullscreenChange={setIsFullscreen}
+              onDriveSyncAvailabilityChange={setIsDriveSyncActive}
               onTimeUpdate={(c, d) => {
                 setCurrentTime(c);
                 if (d) setDuration(d);
@@ -260,6 +266,8 @@ function TheaterRoomContent() {
 
             {/* Bottom Playback Controls */}
             <PlaybackControls
+              provider={playbackState.provider}
+              isDriveSyncActive={isDriveSyncActive}
               status={playbackState.status}
               playbackMode={playbackState.playbackMode || 'VOD'}
               broadcastStatus={playbackState.broadcastStatus || 'UNKNOWN_UNVERIFIED'}
@@ -269,6 +277,9 @@ function TheaterRoomContent() {
               isOwnerOrMod={isOwnerOrMod}
               theaterSetting={theaterTheme}
               inviteUrl={activeInviteUrl || (inviteToken ? generateInviteUrl(slug, inviteToken) : undefined)}
+              isLoadingInvite={isLoadingInvite}
+              inviteError={inviteError}
+              onEnsureInviteUrl={ensureInviteUrl}
               isFullscreen={isFullscreen}
               onToggleFullscreen={() => fullscreenControllerRef.current?.toggle()}
               onPlay={handlePlay}

@@ -145,7 +145,8 @@ export class RealtimeStateManager {
       videoId: string;
       videoUrl: string;
       playbackMode?: PlaybackMode;
-    }
+    },
+    options?: { skipDbPersist?: boolean }
   ): RoomPlaybackState {
     const state = this.roomStates.get(roomId);
     if (!state) throw new Error('Room state not found.');
@@ -162,13 +163,15 @@ export class RealtimeStateManager {
     state.isEmergencyPaused = false;
     state.emergencyPausedBy = null;
 
-    // Persist in DB
-    db.updateRoom(roomId, {
-      currentProvider: data.provider,
-      currentVideoId: data.videoId,
-      currentVideoUrl: data.videoUrl,
-      isEmergencyPaused: false,
-    }).catch(console.error);
+    if (!options?.skipDbPersist) {
+      // Persist in DB
+      db.updateRoom(roomId, {
+        currentProvider: data.provider,
+        currentVideoId: data.videoId,
+        currentVideoUrl: data.videoUrl,
+        isEmergencyPaused: false,
+      }).catch(console.error);
+    }
 
     return state;
   }

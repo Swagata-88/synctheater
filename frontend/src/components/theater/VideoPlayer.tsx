@@ -5,6 +5,7 @@ import Hls from 'hls.js';
 import { AlertCircle, Minimize2, RefreshCw } from 'lucide-react';
 
 import { PlaybackMode, BroadcastStatus } from '../../types';
+import { buildDriveStreamUrl, fetchDrivePlaybackToken, getStoredToken } from '../../lib/api';
 import { classifyYouTubeBroadcast } from '../../lib/broadcastClassifier';
 import {
   enterElementFullscreen,
@@ -20,8 +21,14 @@ const LIVE_RECOVERY_COOLDOWN_MS = 15000;
 const MAX_LIVE_AUTO_RECOVERY_ATTEMPTS = 2;
 const LIVE_RECONNECT_TIMEOUT_MS = 12000;
 const LIVE_CLASSIFICATION_SAMPLE_INTERVAL_MS = 2000;
+const DRIVE_METADATA_TIMEOUT_MS = 15000;
+const SYNC_SEEK_TIMEOUT_MS = 5000;
+// 3.5s post-seek cooldown covers the ~4-5s seek->buffer->discontinuity oscillation cycle
+// observed in browser diagnostics while remaining bounded so legitimate drift recovers promptly.
+const SYNC_POST_SEEK_COOLDOWN_MS = 3500;
 
 interface VideoPlayerProps {
+  roomSlug?: string;
   provider: 'YOUTUBE' | 'DIRECT' | 'HLS' | 'GOOGLE_DRIVE' | 'UNSUPPORTED';
   playbackMode?: PlaybackMode;
   broadcastStatus?: BroadcastStatus;
@@ -48,6 +55,7 @@ interface VideoPlayerProps {
     sequenceNumber?: number;
   }) => void;
   onAutoplayBlocked?: () => void;
+  onDriveSyncAvailabilityChange?: (isSyncActive: boolean) => void;
 }
 
 declare global {
@@ -58,6 +66,7 @@ declare global {
 }
 
 export function VideoPlayer({
+  roomSlug,
   provider,
   playbackMode = 'VOD',
   broadcastStatus = 'UNKNOWN_UNVERIFIED',
@@ -79,6 +88,7 @@ export function VideoPlayer({
   onSeekAction,
   onBroadcastClassification,
   onAutoplayBlocked,
+  onDriveSyncAvailabilityChange,
 }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoElementRef = useRef<HTMLVideoElement>(null);
@@ -124,6 +134,35 @@ export function VideoPlayer({
   const [isReady, setIsReady] = useState(false);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
+  const [driveMode, setDriveMode] = useState<'idle' | 'loading' | 'native' | 'fallback'>('idle');
+  const [driveStreamUrl, setDriveStreamUrl] = useState<string | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [isDriveBuffering, setIsDriveBuffering] = useState(false);
+
+  const driveRenewalPromiseRef = useRef<Promise<boolean> | null>(null);
+  const driveRenewalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drivePendingResumeRef = useRef<{ position: number; shouldPlay: boolean } | null>(null);
+  const driveErrorRecoveredRef = useRef(false);
+  const driveGenerationRef = useRef(0);
+  const syncSeekStateRef = useRef<{
+    inProgress: boolean;
+    provider: VideoPlayerProps['provider'] | null;
+    target: number;
+    startedAt: number;
+    lastCompletedAt: number;
+  } | null>(null);
+  const isHtml5BufferingRef = useRef(false);
+  const lastAppliedYtRateRef = useRef<number | null>(null);
+  const lastAuthoritativeSeekRef = useRef<{
+    sequenceNumber?: number;
+    currentPosition: number;
+  } | null>(null);
+  const currentPositionRef = useRef(currentPosition);
+  currentPositionRef.current = currentPosition;
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+  const onDriveSyncAvailabilityChangeRef = useRef(onDriveSyncAvailabilityChange);
+  onDriveSyncAvailabilityChangeRef.current = onDriveSyncAvailabilityChange;
   const [showManualReconnect, setShowManualReconnect] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectError, setReconnectError] = useState<string | null>(null);
@@ -272,6 +311,10 @@ export function VideoPlayer({
     stallStartedAtRef.current = null;
     lastLoadedFractionRef.current = -1;
     isReconnectingRef.current = false;
+    syncSeekStateRef.current = null;
+    isHtml5BufferingRef.current = false;
+    lastAppliedYtRateRef.current = null;
+    lastAuthoritativeSeekRef.current = null;
     setIsReady(false);
     setShowManualReconnect(false);
     setIsReconnecting(false);
@@ -285,6 +328,107 @@ export function VideoPlayer({
     const elapsed = (Date.now() - lastServerTimestamp) / 1000;
     return Math.max(0, currentPosition + elapsed * playbackRate);
   };
+  const getAuthoritativePositionRef = useRef(getAuthoritativePosition);
+  getAuthoritativePositionRef.current = getAuthoritativePosition;
+
+  const beginSyncSeek = useCallback(
+    (seekProvider: VideoPlayerProps['provider'], target: number, now = Date.now()) => {
+      syncSeekStateRef.current = {
+        inProgress: true,
+        provider: seekProvider,
+        target,
+        startedAt: now,
+        lastCompletedAt: syncSeekStateRef.current?.lastCompletedAt ?? 0,
+      };
+    },
+    []
+  );
+
+  const completeSyncSeek = useCallback((expectedProvider?: VideoPlayerProps['provider']) => {
+    const current = syncSeekStateRef.current;
+    if (!current || !current.inProgress) return;
+    if (expectedProvider && current.provider !== expectedProvider) return;
+    syncSeekStateRef.current = {
+      ...current,
+      inProgress: false,
+      lastCompletedAt: Date.now(),
+    };
+  }, []);
+
+  const canInitiateSyncSeek = useCallback(
+    (seekProvider: VideoPlayerProps['provider'], isBuffering: boolean, now = Date.now()) => {
+      if (isBuffering) return false;
+      const seekState = syncSeekStateRef.current;
+      if (!seekState || seekState.provider !== seekProvider) return true;
+      if (seekState.inProgress) return false;
+      if (
+        seekState.lastCompletedAt > 0 &&
+        now - seekState.lastCompletedAt < SYNC_POST_SEEK_COOLDOWN_MS
+      ) {
+        return false;
+      }
+      return true;
+    },
+    []
+  );
+
+  const clearDriveRenewalTimer = useCallback(() => {
+    if (driveRenewalTimerRef.current) {
+      clearTimeout(driveRenewalTimerRef.current);
+      driveRenewalTimerRef.current = null;
+    }
+  }, []);
+
+  const renewDriveMediaToken = useCallback(
+    async (reason: 'proactive' | 'error'): Promise<boolean> => {
+      if (provider !== 'GOOGLE_DRIVE' || !roomSlug || !videoId || !getStoredToken()) {
+        return false;
+      }
+      if (driveRenewalPromiseRef.current) {
+        return driveRenewalPromiseRef.current;
+      }
+
+      const myDriveGen = driveGenerationRef.current;
+      const promise = (async () => {
+        try {
+          const res = await fetchDrivePlaybackToken(roomSlug, videoId);
+          if (myDriveGen !== driveGenerationRef.current || !res?.mediaToken) {
+            return false;
+          }
+
+          const video = videoElementRef.current;
+          const preservedPosition =
+            video && Number.isFinite(video.currentTime) && video.currentTime > 0
+              ? video.currentTime
+              : getAuthoritativePositionRef.current();
+          const shouldPlay = statusRef.current === 'PLAYING' && !isEmergencyPausedRef.current;
+
+          drivePendingResumeRef.current = { position: preservedPosition, shouldPlay };
+          if (reason === 'proactive') {
+            driveErrorRecoveredRef.current = false;
+          }
+          setDriveStreamUrl(buildDriveStreamUrl(roomSlug, videoId, res.mediaToken));
+          setDriveMode('native');
+
+          clearDriveRenewalTimer();
+          const renewDelayMs = Math.max((res.expiresInSeconds - 60) * 1000, 30_000);
+          driveRenewalTimerRef.current = setTimeout(() => {
+            void renewDriveMediaToken('proactive');
+          }, renewDelayMs);
+
+          return true;
+        } catch {
+          return false;
+        }
+      })().finally(() => {
+        driveRenewalPromiseRef.current = null;
+      });
+
+      driveRenewalPromiseRef.current = promise;
+      return promise;
+    },
+    [provider, roomSlug, videoId, clearDriveRenewalTimer]
+  );
 
   // --- YOUTUBE IFRAME API INITIALIZATION ---
   useEffect(() => {
@@ -377,7 +521,15 @@ export function VideoPlayer({
 
             // VOD initialization
             const targetPos = getAuthoritativePosition();
+            lastAuthoritativeSeekRef.current = {
+              sequenceNumber: sequenceNumberRef.current,
+              currentPosition: currentPositionRef.current,
+            };
             event.target.seekTo(targetPos, true);
+            if (typeof event?.target?.setPlaybackRate === 'function') {
+              event.target.setPlaybackRate(playbackRateRef.current);
+              lastAppliedYtRateRef.current = playbackRateRef.current;
+            }
             if (statusRef.current === 'PLAYING') {
               event.target.playVideo();
             } else {
@@ -387,6 +539,9 @@ export function VideoPlayer({
           onStateChange: (event: any) => {
             if (!isSubscribed || isTearingDown || myGeneration !== playerGenerationRef.current) return;
             const playerState = event?.data;
+            if (playerState === 1 || playerState === 2 || playerState === 0 || playerState === 5) {
+              completeSyncSeek('YOUTUBE');
+            }
             if (playerState === 1) {
               const d = event?.target?.getDuration?.();
               if (typeof d === 'number' && Number.isFinite(d)) {
@@ -413,6 +568,7 @@ export function VideoPlayer({
           },
           onError: (event: any) => {
             if (!isSubscribed || isTearingDown || myGeneration !== playerGenerationRef.current) return;
+            completeSyncSeek('YOUTUBE');
             evaluateClassification({ errorCode: event?.data });
           },
           onAutoplayBlocked: () => {
@@ -457,9 +613,77 @@ export function VideoPlayer({
     };
   }, [provider, videoId]);
 
-  // --- HLS / HTML5 VIDEO INITIALIZATION ---
+  // Notify parent when synchronized native Google Drive streaming becomes active/inactive
   useEffect(() => {
-    if (provider !== 'HLS' && provider !== 'DIRECT') return;
+    const syncActive =
+      provider === 'GOOGLE_DRIVE' &&
+      driveMode === 'native' &&
+      (isReady || Boolean(drivePendingResumeRef.current));
+    onDriveSyncAvailabilityChangeRef.current?.(syncActive);
+  }, [provider, driveMode, isReady]);
+
+  // --- GOOGLE DRIVE PLAYBACK TOKEN INITIALIZATION ---
+  useEffect(() => {
+    driveGenerationRef.current += 1;
+    const myDriveGen = driveGenerationRef.current;
+    clearDriveRenewalTimer();
+    driveRenewalPromiseRef.current = null;
+    drivePendingResumeRef.current = null;
+    driveErrorRecoveredRef.current = false;
+
+    if (provider !== 'GOOGLE_DRIVE') {
+      setDriveMode('idle');
+      setDriveStreamUrl(null);
+      setDriveError(null);
+      setIsDriveBuffering(false);
+      return;
+    }
+
+    if (!roomSlug || !videoId || !getStoredToken()) {
+      setDriveStreamUrl(null);
+      setDriveError(null);
+      setIsDriveBuffering(false);
+      setDriveMode('fallback');
+      return;
+    }
+
+    let isSubscribed = true;
+    setDriveMode('loading');
+    setDriveError(null);
+    setDriveStreamUrl(null);
+    setIsDriveBuffering(false);
+
+    fetchDrivePlaybackToken(roomSlug, videoId)
+      .then((res) => {
+        if (!isSubscribed || myDriveGen !== driveGenerationRef.current) return;
+        if (!res?.mediaToken) {
+          throw new Error('Missing playback token from server.');
+        }
+        setDriveStreamUrl(buildDriveStreamUrl(roomSlug, videoId, res.mediaToken));
+        setDriveMode('native');
+
+        const renewDelayMs = Math.max((res.expiresInSeconds - 60) * 1000, 30_000);
+        driveRenewalTimerRef.current = setTimeout(() => {
+          void renewDriveMediaToken('proactive');
+        }, renewDelayMs);
+      })
+      .catch((err: any) => {
+        if (!isSubscribed || myDriveGen !== driveGenerationRef.current) return;
+        setDriveStreamUrl(null);
+        setDriveError(err?.message || 'Authenticated Google Drive stream unavailable.');
+        setDriveMode('fallback');
+      });
+
+    return () => {
+      isSubscribed = false;
+      clearDriveRenewalTimer();
+    };
+  }, [provider, roomSlug, videoId, clearDriveRenewalTimer, renewDriveMediaToken]);
+
+  // --- HLS / HTML5 / NATIVE DRIVE VIDEO INITIALIZATION ---
+  useEffect(() => {
+    const isDriveNative = provider === 'GOOGLE_DRIVE' && driveMode === 'native' && Boolean(driveStreamUrl);
+    if (provider !== 'HLS' && provider !== 'DIRECT' && !isDriveNative) return;
     const video = videoElementRef.current;
     if (!video) return;
 
@@ -479,6 +703,10 @@ export function VideoPlayer({
           setIsReady(true);
           onPlayerReady?.();
           const target = getAuthoritativePosition();
+          lastAuthoritativeSeekRef.current = {
+            sequenceNumber: sequenceNumberRef.current,
+            currentPosition: currentPositionRef.current,
+          };
           video.currentTime = target;
           if (status === 'PLAYING') video.play().catch(() => {});
         });
@@ -494,20 +722,191 @@ export function VideoPlayer({
         setIsReady(true);
         onPlayerReady?.();
         const target = getAuthoritativePosition();
+        lastAuthoritativeSeekRef.current = {
+          sequenceNumber: sequenceNumberRef.current,
+          currentPosition: currentPositionRef.current,
+        };
         video.currentTime = target;
         if (status === 'PLAYING') video.play().catch(() => {});
+      };
+    } else if (isDriveNative && driveStreamUrl) {
+      const myDriveGen = driveGenerationRef.current;
+      let metadataTimeoutId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        metadataTimeoutId = null;
+        if (!isSubscribed || myDriveGen !== driveGenerationRef.current) return;
+        drivePendingResumeRef.current = null;
+        setIsReady(false);
+        setIsDriveBuffering(false);
+        setDriveError('Google Drive video stream timed out while loading metadata. Falling back to preview.');
+        setDriveStreamUrl(null);
+        setDriveMode('fallback');
+      }, DRIVE_METADATA_TIMEOUT_MS);
+
+      const clearMetadataTimeout = () => {
+        if (metadataTimeoutId !== null) {
+          clearTimeout(metadataTimeoutId);
+          metadataTimeoutId = null;
+        }
+      };
+
+      video.preload = 'metadata';
+      video.src = driveStreamUrl;
+      video.onloadedmetadata = () => {
+        clearMetadataTimeout();
+        if (!isSubscribed || myDriveGen !== driveGenerationRef.current) return;
+        const pendingResume = drivePendingResumeRef.current;
+        drivePendingResumeRef.current = null;
+        setIsReady(true);
+        setIsDriveBuffering(false);
+        if (!pendingResume) {
+          onPlayerReady?.();
+        }
+        const target = pendingResume ? pendingResume.position : getAuthoritativePositionRef.current();
+        lastAuthoritativeSeekRef.current = {
+          sequenceNumber: sequenceNumberRef.current,
+          currentPosition: currentPositionRef.current,
+        };
+        video.currentTime = target;
+        if (video.playbackRate !== playbackRateRef.current) {
+          video.playbackRate = playbackRateRef.current;
+        }
+        const shouldPlay = pendingResume
+          ? pendingResume.shouldPlay
+          : statusRef.current === 'PLAYING' && !isEmergencyPausedRef.current;
+        if (shouldPlay) video.play().catch(() => {});
+      };
+      video.onwaiting = () => {
+        if (isSubscribed && myDriveGen === driveGenerationRef.current) {
+          setIsDriveBuffering(true);
+        }
+      };
+      video.onstalled = () => {
+        if (isSubscribed && myDriveGen === driveGenerationRef.current) {
+          setIsDriveBuffering(true);
+        }
+      };
+      video.onplaying = () => {
+        clearMetadataTimeout();
+        if (isSubscribed && myDriveGen === driveGenerationRef.current) {
+          setIsDriveBuffering(false);
+        }
+      };
+      video.oncanplay = () => {
+        clearMetadataTimeout();
+        if (isSubscribed && myDriveGen === driveGenerationRef.current) {
+          setIsDriveBuffering(false);
+        }
+      };
+      video.onerror = () => {
+        clearMetadataTimeout();
+        if (!isSubscribed || myDriveGen !== driveGenerationRef.current) return;
+        const errorCode = video.error?.code;
+        const isTokenRecoverableError =
+          errorCode === undefined ||
+          (errorCode !== 1 && errorCode !== 3); // Skip token renewal for MEDIA_ERR_ABORTED (1) and MEDIA_ERR_DECODE (3)
+
+        if (isTokenRecoverableError && !driveErrorRecoveredRef.current) {
+          driveErrorRecoveredRef.current = true;
+          setIsDriveBuffering(true);
+          void renewDriveMediaToken('error').then((renewed) => {
+            if (!isSubscribed || myDriveGen !== driveGenerationRef.current || renewed) return;
+            drivePendingResumeRef.current = null;
+            setIsReady(false);
+            setIsDriveBuffering(false);
+            setDriveError('Google Drive video playback failed. Falling back to preview.');
+            setDriveStreamUrl(null);
+            setDriveMode('fallback');
+          });
+          return;
+        }
+        drivePendingResumeRef.current = null;
+        setIsReady(false);
+        setIsDriveBuffering(false);
+        setDriveError('Google Drive video playback failed. Falling back to preview.');
+        setDriveStreamUrl(null);
+        setDriveMode('fallback');
+      };
+
+      return () => {
+        clearMetadataTimeout();
+        isSubscribed = false;
+        setIsReady(false);
+        setIsDriveBuffering(false);
+        video.onloadedmetadata = null;
+        video.onwaiting = null;
+        video.onstalled = null;
+        video.onplaying = null;
+        video.oncanplay = null;
+        video.onerror = null;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
       };
     }
 
     return () => {
       isSubscribed = false;
       setIsReady(false);
+      setIsDriveBuffering(false);
+      video.onloadedmetadata = null;
+      video.onwaiting = null;
+      video.onplaying = null;
+      video.oncanplay = null;
+      video.onerror = null;
+      if (isDriveNative) {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      }
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [provider, videoUrl]);
+  }, [provider, videoUrl, driveMode, driveStreamUrl]);
+
+  // Production HTML5 / Google Drive seek-completion and buffering state tracking
+  useEffect(() => {
+    const isHtml5Provider =
+      provider === 'DIRECT' ||
+      provider === 'HLS' ||
+      (provider === 'GOOGLE_DRIVE' && driveMode === 'native');
+    const video = videoElementRef.current;
+    if (!isHtml5Provider || !video) {
+      isHtml5BufferingRef.current = false;
+      syncSeekStateRef.current = null;
+      return;
+    }
+
+    const onWaitingOrStalled = () => {
+      isHtml5BufferingRef.current = true;
+    };
+    const onPlayingOrCanPlay = () => {
+      isHtml5BufferingRef.current = false;
+    };
+    const onSeekedOrError = () => {
+      isHtml5BufferingRef.current = false;
+      completeSyncSeek(provider);
+    };
+
+    video.addEventListener('waiting', onWaitingOrStalled);
+    video.addEventListener('stalled', onWaitingOrStalled);
+    video.addEventListener('playing', onPlayingOrCanPlay);
+    video.addEventListener('canplay', onPlayingOrCanPlay);
+    video.addEventListener('seeked', onSeekedOrError);
+    video.addEventListener('error', onSeekedOrError);
+
+    return () => {
+      isHtml5BufferingRef.current = false;
+      syncSeekStateRef.current = null;
+      video.removeEventListener('waiting', onWaitingOrStalled);
+      video.removeEventListener('stalled', onWaitingOrStalled);
+      video.removeEventListener('playing', onPlayingOrCanPlay);
+      video.removeEventListener('canplay', onPlayingOrCanPlay);
+      video.removeEventListener('seeked', onSeekedOrError);
+      video.removeEventListener('error', onSeekedOrError);
+    };
+  }, [provider, videoUrl, driveMode, driveStreamUrl, completeSyncSeek]);
 
   // --- DRIFT COMPENSATION (VOD), BOUNDED STALL RECOVERY (LIVE) & PERIODIC CLASSIFICATION SAMPLING ---
   useEffect(() => {
@@ -590,6 +989,20 @@ export function VideoPlayer({
       }
 
       const authPos = getAuthoritativePosition();
+      const now = Date.now();
+      let pausedAuthChanged = false;
+      if (status === 'PLAYING') {
+        lastAuthoritativeSeekRef.current = { sequenceNumber, currentPosition };
+      } else if (status === 'PAUSED') {
+        const prevAuthSeek = lastAuthoritativeSeekRef.current;
+        pausedAuthChanged =
+          (sequenceNumber !== undefined && prevAuthSeek?.sequenceNumber !== sequenceNumber) ||
+          prevAuthSeek === null ||
+          Math.abs(prevAuthSeek.currentPosition - currentPosition) > 0.01;
+        if (pausedAuthChanged) {
+          lastAuthoritativeSeekRef.current = { sequenceNumber, currentPosition };
+        }
+      }
 
       // YouTube Sync
       if (provider === 'YOUTUBE' && ytPlayerRef.current && isReady) {
@@ -597,6 +1010,20 @@ export function VideoPlayer({
           const ytState = ytPlayerRef.current.getPlayerState?.();
           const localYtTime = ytPlayerRef.current.getCurrentTime?.() || 0;
           const delta = Math.abs(localYtTime - authPos);
+
+          // Resolve in-progress YouTube seek if target reached or bounded timeout elapsed
+          if (
+            syncSeekStateRef.current?.inProgress &&
+            syncSeekStateRef.current.provider === 'YOUTUBE'
+          ) {
+            const elapsedSeekMs = now - syncSeekStateRef.current.startedAt;
+            if (
+              (ytState === 1 && Math.abs(localYtTime - syncSeekStateRef.current.target) <= 2.5) ||
+              elapsedSeekMs >= SYNC_SEEK_TIMEOUT_MS
+            ) {
+              completeSyncSeek('YOUTUBE');
+            }
+          }
 
           // Duration update
           const d = ytPlayerRef.current.getDuration?.() || 0;
@@ -613,18 +1040,53 @@ export function VideoPlayer({
             ytPlayerRef.current.pauseVideo();
           }
 
-          // Hard seek if drift > 2.5s
-          if (delta > 2.5) {
-            ytPlayerRef.current.seekTo(authPos, true);
+          // Playback rate synchronization (avoid redundant API calls)
+          if (
+            typeof ytPlayerRef.current.setPlaybackRate === 'function' &&
+            lastAppliedYtRateRef.current !== playbackRate
+          ) {
+            ytPlayerRef.current.setPlaybackRate(playbackRate);
+            lastAppliedYtRateRef.current = playbackRate;
+          }
+
+          // Hard seek only while PLAYING, not buffering, no seek in progress, and cooldown elapsed;
+          // or apply a one-time explicit authoritative seek if sequenceNumber/currentPosition changed while PAUSED
+          const isYtBufferingOrUnready = ytState === 3 || ytState === -1 || ytState === 5;
+          const willHardSeek =
+            (status === 'PLAYING' &&
+              !isEmergencyPaused &&
+              delta > 2.5 &&
+              canInitiateSyncSeek('YOUTUBE', isYtBufferingOrUnready, now)) ||
+            (pausedAuthChanged && !isEmergencyPaused && Math.abs(localYtTime - currentPosition) > 0.5);
+          if (willHardSeek) {
+            const targetPos = status === 'PAUSED' ? currentPosition : authPos;
+            beginSyncSeek('YOUTUBE', targetPos, now);
+            ytPlayerRef.current.seekTo(targetPos, true);
           }
         } catch (e) {}
       }
 
-      // HTML5 / HLS Sync
-      if ((provider === 'DIRECT' || provider === 'HLS') && videoElementRef.current && isReady) {
+      // HTML5 / HLS / Native Google Drive Sync
+      if (
+        (provider === 'DIRECT' ||
+          provider === 'HLS' ||
+          (provider === 'GOOGLE_DRIVE' && driveMode === 'native')) &&
+        videoElementRef.current &&
+        isReady
+      ) {
         const video = videoElementRef.current;
         const localTime = video.currentTime;
         const delta = Math.abs(localTime - authPos);
+
+        // Bounded safety timeout if seeked event was missed
+        if (
+          syncSeekStateRef.current?.inProgress &&
+          syncSeekStateRef.current.provider === provider &&
+          !video.seeking &&
+          now - syncSeekStateRef.current.startedAt >= SYNC_SEEK_TIMEOUT_MS
+        ) {
+          completeSyncSeek(provider);
+        }
 
         setDuration(video.duration || 0);
         setCurrentTime(localTime);
@@ -636,9 +1098,23 @@ export function VideoPlayer({
           video.pause();
         }
 
-        // Hard seek if drift > 2.5s
-        if (delta > 2.5) {
-          video.currentTime = authPos;
+        // Hard seek only while PLAYING, not seeking/buffering/under-buffered, and cooldown elapsed;
+        // or apply a one-time explicit authoritative seek if sequenceNumber/currentPosition changed while PAUSED
+        const isHtml5Buffering =
+          video.seeking ||
+          isHtml5BufferingRef.current ||
+          isDriveBuffering ||
+          (video.readyState > 0 && video.readyState < 3);
+        const willHardSeek =
+          (status === 'PLAYING' &&
+            !isEmergencyPaused &&
+            delta > 2.5 &&
+            canInitiateSyncSeek(provider, isHtml5Buffering, now)) ||
+          (pausedAuthChanged && !isEmergencyPaused && Math.abs(localTime - currentPosition) > 0.5);
+        if (willHardSeek) {
+          const targetPos = status === 'PAUSED' ? currentPosition : authPos;
+          beginSyncSeek(provider, targetPos, now);
+          video.currentTime = targetPos;
         }
 
         // Adjust rate if needed
@@ -649,7 +1125,24 @@ export function VideoPlayer({
     }, 1000);
 
     return () => clearInterval(syncInterval);
-  }, [provider, playbackMode, status, isEmergencyPaused, showManualReconnect, currentPosition, playbackRate, lastServerTimestamp, isReady]);
+  }, [
+    provider,
+    driveMode,
+    driveStreamUrl,
+    isDriveBuffering,
+    playbackMode,
+    status,
+    isEmergencyPaused,
+    showManualReconnect,
+    currentPosition,
+    playbackRate,
+    lastServerTimestamp,
+    sequenceNumber,
+    isReady,
+    beginSyncSeek,
+    completeSyncSeek,
+    canInitiateSyncSeek,
+  ]);
 
   // Immediate Pause/Play Trigger on Emergency Pause or State Transition
   useEffect(() => {
@@ -665,7 +1158,12 @@ export function VideoPlayer({
         try {
           ytPlayerRef.current.pauseVideo();
         } catch (e) {}
-      } else if ((provider === 'DIRECT' || provider === 'HLS') && videoElementRef.current) {
+      } else if (
+        (provider === 'DIRECT' ||
+          provider === 'HLS' ||
+          (provider === 'GOOGLE_DRIVE' && driveMode === 'native')) &&
+        videoElementRef.current
+      ) {
         videoElementRef.current.pause();
       }
     } else if (playbackMode === 'LIVE' && status === 'PLAYING' && provider === 'YOUTUBE' && ytPlayerRef.current) {
@@ -673,7 +1171,7 @@ export function VideoPlayer({
         ytPlayerRef.current.playVideo();
       } catch (e) {}
     }
-  }, [status, isEmergencyPaused, playbackMode, provider, isReady]);
+  }, [status, isEmergencyPaused, playbackMode, provider, driveMode, isReady]);
 
   const handleManualReconnect = () => {
     if (
@@ -779,18 +1277,42 @@ export function VideoPlayer({
         </div>
       )}
 
-      {/* 2. DIRECT HTML5 OR HLS PLAYER */}
-      {(provider === 'DIRECT' || provider === 'HLS') && (
-        <video
-          ref={videoElementRef}
-          className="w-full h-full object-contain bg-[#000000]"
-          playsInline
-          controls={isOwnerOrMod}
-        />
+      {/* 2. DIRECT HTML5, HLS, OR NATIVE GOOGLE DRIVE PLAYER */}
+      {(provider === 'DIRECT' ||
+        provider === 'HLS' ||
+        (provider === 'GOOGLE_DRIVE' && driveMode === 'native')) && (
+        <div className="relative w-full h-full">
+          <video
+            ref={videoElementRef}
+            data-testid={provider === 'GOOGLE_DRIVE' ? 'native-drive-video' : undefined}
+            className="w-full h-full object-contain bg-[#000000]"
+            preload={provider === 'GOOGLE_DRIVE' ? 'metadata' : undefined}
+            playsInline
+            controls={isOwnerOrMod}
+          />
+          {provider === 'GOOGLE_DRIVE' && isDriveBuffering && (
+            <div
+              data-testid="drive-stream-buffering"
+              className="absolute top-3 left-3 z-20 px-3 py-1 rounded-full bg-[#171717]/90 border border-[#D6B56D]/40 text-[#F0D89F] text-xs font-semibold pointer-events-none"
+            >
+              Buffering Google Drive stream...
+            </div>
+          )}
+        </div>
       )}
 
-      {/* 3. GOOGLE DRIVE PREVIEW EMBED */}
-      {provider === 'GOOGLE_DRIVE' && (
+      {/* 3. GOOGLE DRIVE LOADING / PREVIEW FALLBACK */}
+      {provider === 'GOOGLE_DRIVE' && driveMode === 'loading' && (
+        <div
+          data-testid="drive-stream-loading"
+          className="flex flex-col items-center justify-center gap-3 p-8 text-center"
+        >
+          <span className="w-7 h-7 border-2 border-[#D6B56D] border-t-transparent rounded-full animate-spin" />
+          <p className="text-xs text-[#B9B9B9]">Initializing authenticated Google Drive stream...</p>
+        </div>
+      )}
+
+      {provider === 'GOOGLE_DRIVE' && (driveMode === 'fallback' || driveMode === 'idle') && (
         <div className="relative w-full h-full">
           <div
             className={`absolute top-3 left-3 ${
@@ -800,6 +1322,11 @@ export function VideoPlayer({
             <AlertCircle className="w-4 h-4 text-[#D6B56D] shrink-0" />
             <p className="leading-tight">
               <strong>Google Drive Preview:</strong> Automatic playback synchronization and seek control cannot be guaranteed due to third-party iframe sandboxing policies.
+              {driveError && (
+                <span className="block text-[11px] text-red-300 mt-1" data-testid="drive-stream-error">
+                  {driveError}
+                </span>
+              )}
             </p>
           </div>
           <iframe

@@ -151,7 +151,7 @@ describe('VideoPlayer LIVE Initialization & VOD Drift Isolation', () => {
   });
 
   it('VOD mode retains initial seekTo and the 2.5-second hard-seek drift threshold', () => {
-    // Initialize at position 10s while paused
+    // Initialize at position 10s while playing
     mockPlayerInstance.getCurrentTime.mockReturnValue(10);
 
     render(
@@ -160,7 +160,7 @@ describe('VideoPlayer LIVE Initialization & VOD Drift Isolation', () => {
         playbackMode="VOD"
         videoId="dQw4w9WgXcQ"
         videoUrl="https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        status="PAUSED"
+        status="PLAYING"
         currentPosition={10}
         playbackRate={1}
         lastServerTimestamp={Date.now()}
@@ -174,22 +174,24 @@ describe('VideoPlayer LIVE Initialization & VOD Drift Isolation', () => {
 
     // VOD initialization seeks to targetPos (10)
     expect(mockPlayerInstance.seekTo).toHaveBeenCalledWith(10, true);
-    expect(mockPlayerInstance.pauseVideo).toHaveBeenCalled();
+    expect(mockPlayerInstance.playVideo).toHaveBeenCalled();
     mockPlayerInstance.seekTo.mockClear();
 
-    // Drift = 2.0s (<= 2.5s) -> should NOT trigger hard seek
-    mockPlayerInstance.getCurrentTime.mockReturnValue(12.0);
+    // At t=+1100ms, authPos = 11.1. Drift = 2.0s (13.1 - 11.1 <= 2.5s) -> should NOT trigger hard seek
+    mockPlayerInstance.getCurrentTime.mockReturnValue(13.1);
     act(() => {
       vi.advanceTimersByTime(1100);
     });
     expect(mockPlayerInstance.seekTo).not.toHaveBeenCalled();
 
-    // Drift = 3.0s (> 2.5s) -> MUST trigger hard seek to authoritative position (10)
-    mockPlayerInstance.getCurrentTime.mockReturnValue(13.0);
+    // At t=+2000ms (2nd interval tick), authPos = 12.0. Drift = 3.2s (15.2 - 12.0 > 2.5s) -> MUST trigger hard seek to 12.0
+    mockPlayerInstance.getCurrentTime.mockReturnValue(15.2);
     act(() => {
       vi.advanceTimersByTime(1100);
     });
-    expect(mockPlayerInstance.seekTo).toHaveBeenCalledWith(10, true);
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalled();
+    expect(mockPlayerInstance.seekTo.mock.calls[0][0]).toBeCloseTo(12.0, 1);
+    expect(mockPlayerInstance.seekTo.mock.calls[0][1]).toBe(true);
   });
 });
 
@@ -685,5 +687,407 @@ describe('VideoPlayer Phase 16.4.6 Sampling, Readiness & Reconnect Hardening', (
       />
     );
     unmount();
+  });
+});
+
+describe('Phase 17.5.4.7.2: Shared Playback Synchronization Stabilization', () => {
+  let mockPlayerInstance: any;
+  let capturedEvents: any;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockPlayerInstance = {
+      seekTo: vi.fn(),
+      playVideo: vi.fn(),
+      pauseVideo: vi.fn(),
+      setPlaybackRate: vi.fn(),
+      getPlaybackRate: vi.fn(() => 1),
+      destroy: vi.fn(),
+      getPlayerState: vi.fn(() => 1),
+      getCurrentTime: vi.fn(() => 10),
+      getDuration: vi.fn(() => 600),
+    };
+    capturedEvents = null;
+
+    (window as any).YT = {
+      Player: vi.fn(function (_elId: string, opts: any) {
+        capturedEvents = opts.events;
+        return mockPlayerInstance;
+      }),
+    };
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (window as any).YT;
+    vi.restoreAllMocks();
+  });
+
+  it('prevents repeated hard seeks during YouTube buffering and recovers once playing after cooldown', () => {
+    mockPlayerInstance.getCurrentTime.mockReturnValue(10);
+    render(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-buf-1"
+        videoUrl="https://www.youtube.com/watch?v=yt-buf-1"
+        status="PLAYING"
+        currentPosition={10}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={false}
+      />
+    );
+
+    act(() => {
+      capturedEvents.onReady({ target: mockPlayerInstance });
+    });
+    mockPlayerInstance.seekTo.mockClear();
+
+    // Simulate large drift while player is BUFFERING (state 3) -> must NOT seek
+    mockPlayerInstance.getPlayerState.mockReturnValue(3);
+    mockPlayerInstance.getCurrentTime.mockReturnValue(1);
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(mockPlayerInstance.seekTo).not.toHaveBeenCalled();
+
+    // Recover to PLAYING (state 1) -> triggers single hard seek
+    mockPlayerInstance.getPlayerState.mockReturnValue(1);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(1);
+
+    // Immediately transitions to BUFFERING and stays drifted -> must NOT seek again
+    mockPlayerInstance.getPlayerState.mockReturnValue(3);
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('prevents repeated hard seeks while an earlier YouTube seek is unresolved and permits correction after cooldown', () => {
+    mockPlayerInstance.getCurrentTime.mockReturnValue(10);
+    render(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-cd-1"
+        videoUrl="https://www.youtube.com/watch?v=yt-cd-1"
+        status="PLAYING"
+        currentPosition={10}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={false}
+      />
+    );
+
+    act(() => {
+      capturedEvents.onReady({ target: mockPlayerInstance });
+    });
+    mockPlayerInstance.seekTo.mockClear();
+
+    // Trigger first hard seek (drift > 2.5s) while player lags at 2s
+    mockPlayerInstance.getCurrentTime.mockReturnValue(2);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(1);
+
+    // While seek is unresolved (before state change / target reached / 5s timeout),
+    // subsequent ticks must NOT issue another hard seek
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(1);
+
+    // Complete seek via onStateChange(1), then stay inside 3.5s cooldown
+    act(() => {
+      capturedEvents.onStateChange({ data: 1, target: mockPlayerInstance });
+    });
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(1);
+
+    // Advance past 3.5s cooldown with remaining drift -> legitimate correction permitted
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not trigger automatic drift hard seeks while PAUSED, but applies explicit paused seeks', () => {
+    mockPlayerInstance.getCurrentTime.mockReturnValue(10);
+    const { rerender } = render(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-pause-1"
+        videoUrl="https://www.youtube.com/watch?v=yt-pause-1"
+        status="PAUSED"
+        currentPosition={10}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={false}
+      />
+    );
+
+    act(() => {
+      capturedEvents.onReady({ target: mockPlayerInstance });
+    });
+    mockPlayerInstance.seekTo.mockClear();
+
+    // Local time drifts > 2.5s while PAUSED with unchanged sequence/position -> NO automatic hard seek
+    mockPlayerInstance.getCurrentTime.mockReturnValue(20);
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(mockPlayerInstance.seekTo).not.toHaveBeenCalled();
+
+    // Explicit remote seek while PAUSED (new sequenceNumber & currentPosition) -> applies once
+    rerender(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-pause-1"
+        videoUrl="https://www.youtube.com/watch?v=yt-pause-1"
+        status="PAUSED"
+        currentPosition={55}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={2}
+        isOwnerOrMod={false}
+      />
+    );
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledTimes(1);
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalledWith(55, true);
+  });
+
+  it('synchronizes YouTube playbackRate without spamming redundant calls', () => {
+    const { rerender } = render(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-rate-1"
+        videoUrl="https://www.youtube.com/watch?v=yt-rate-1"
+        status="PLAYING"
+        currentPosition={0}
+        playbackRate={1.25}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={false}
+      />
+    );
+
+    act(() => {
+      capturedEvents.onReady({ target: mockPlayerInstance });
+    });
+    expect(mockPlayerInstance.setPlaybackRate).toHaveBeenCalledTimes(1);
+    expect(mockPlayerInstance.setPlaybackRate).toHaveBeenCalledWith(1.25);
+
+    // Advancing multiple sync ticks with unchanged rate does NOT call setPlaybackRate again
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(mockPlayerInstance.setPlaybackRate).toHaveBeenCalledTimes(1);
+
+    // Changing playbackRate updates YouTube once
+    rerender(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-rate-1"
+        videoUrl="https://www.youtube.com/watch?v=yt-rate-1"
+        status="PLAYING"
+        currentPosition={4}
+        playbackRate={1.5}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={2}
+        isOwnerOrMod={false}
+      />
+    );
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(mockPlayerInstance.setPlaybackRate).toHaveBeenCalledTimes(2);
+    expect(mockPlayerInstance.setPlaybackRate).toHaveBeenLastCalledWith(1.5);
+  });
+
+  it('prevents HTML5 seeking/waiting oscillation, recovers after seeked + cooldown, and cleans up on provider switch/unmount', () => {
+    const { container, rerender, unmount } = render(
+      <VideoPlayer
+        provider="DIRECT"
+        playbackMode="VOD"
+        videoId="direct.mp4"
+        videoUrl="https://example.com/direct.mp4"
+        status="PLAYING"
+        currentPosition={10}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={false}
+      />
+    );
+
+    const video = container.querySelector('video') as HTMLVideoElement;
+    const removeSpy = vi.spyOn(video, 'removeEventListener');
+    vi.spyOn(video, 'play').mockResolvedValue(undefined);
+    let currentTimeVal = 10;
+    let seekingVal = false;
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => currentTimeVal,
+      set: (v: number) => {
+        currentTimeVal = v;
+      },
+    });
+    Object.defineProperty(video, 'seeking', {
+      configurable: true,
+      get: () => seekingVal,
+    });
+    Object.defineProperty(video, 'readyState', {
+      configurable: true,
+      get: () => 4,
+    });
+
+    act(() => {
+      video.dispatchEvent(new Event('loadedmetadata'));
+    });
+
+    // Simulate waiting/buffering with large drift -> must NOT seek
+    currentTimeVal = 1;
+    act(() => {
+      video.dispatchEvent(new Event('waiting'));
+      vi.advanceTimersByTime(3000);
+    });
+    expect(currentTimeVal).toBe(1);
+
+    // Playback resumes -> single hard seek happens, then seeking=true blocks re-seeking
+    act(() => {
+      video.dispatchEvent(new Event('playing'));
+      vi.advanceTimersByTime(1000);
+    });
+    expect(currentTimeVal).toBeGreaterThan(10);
+
+    const afterFirstSeek = currentTimeVal;
+    seekingVal = true;
+    currentTimeVal = 2; // Simulate snapback while seeking
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(currentTimeVal).toBe(2);
+
+    // Finish seek, wait past 3.5s cooldown -> recovery seek runs
+    seekingVal = false;
+    act(() => {
+      video.dispatchEvent(new Event('seeked'));
+      vi.advanceTimersByTime(4000);
+    });
+    expect(currentTimeVal).toBeGreaterThan(afterFirstSeek);
+
+    // Switch provider to YOUTUBE -> resets stale seek state and removes HTML5 listeners
+    rerender(
+      <VideoPlayer
+        provider="YOUTUBE"
+        playbackMode="VOD"
+        videoId="yt-after-direct"
+        videoUrl="https://www.youtube.com/watch?v=yt-after-direct"
+        status="PLAYING"
+        currentPosition={0}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={2}
+        isOwnerOrMod={false}
+      />
+    );
+    expect(removeSpy).toHaveBeenCalledWith('seeked', expect.any(Function));
+
+    act(() => {
+      capturedEvents.onReady({ target: mockPlayerInstance });
+    });
+    mockPlayerInstance.seekTo.mockClear();
+    mockPlayerInstance.getCurrentTime.mockReturnValue(0);
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    // Fresh YouTube seek is not blocked by prior DIRECT seek state
+    expect(mockPlayerInstance.seekTo).toHaveBeenCalled();
+
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    unmount();
+    expect(clearIntervalSpy).toHaveBeenCalled();
+  });
+
+  it('keeps two participants synchronized without oscillation', () => {
+    const startTs = Date.now();
+    const playerA = { ...mockPlayerInstance, seekTo: vi.fn(), playVideo: vi.fn(), pauseVideo: vi.fn(), setPlaybackRate: vi.fn(), getPlaybackRate: vi.fn(() => 1), destroy: vi.fn(), getPlayerState: vi.fn(() => 1), getCurrentTime: vi.fn(() => 10), getDuration: vi.fn(() => 600) };
+    const playerB = { ...mockPlayerInstance, seekTo: vi.fn(), playVideo: vi.fn(), pauseVideo: vi.fn(), setPlaybackRate: vi.fn(), getPlaybackRate: vi.fn(() => 1), destroy: vi.fn(), getPlayerState: vi.fn(() => 1), getCurrentTime: vi.fn(() => 4), getDuration: vi.fn(() => 600) };
+    const eventsList: any[] = [];
+    let idx = 0;
+
+    (window as any).YT.Player = vi.fn(function (_elId: string, opts: any) {
+      eventsList.push(opts.events);
+      return idx++ === 0 ? playerA : playerB;
+    });
+
+    render(
+      <>
+        <VideoPlayer
+          provider="YOUTUBE"
+          playbackMode="VOD"
+          videoId="shared-vid"
+          videoUrl="https://www.youtube.com/watch?v=shared-vid"
+          status="PLAYING"
+          currentPosition={10}
+          playbackRate={1}
+          lastServerTimestamp={startTs}
+          sequenceNumber={1}
+          isOwnerOrMod={true}
+        />
+        <VideoPlayer
+          provider="YOUTUBE"
+          playbackMode="VOD"
+          videoId="shared-vid"
+          videoUrl="https://www.youtube.com/watch?v=shared-vid"
+          status="PLAYING"
+          currentPosition={10}
+          playbackRate={1}
+          lastServerTimestamp={startTs}
+          sequenceNumber={1}
+          isOwnerOrMod={false}
+        />
+      </>
+    );
+
+    act(() => {
+      eventsList[0].onReady({ target: playerA });
+      eventsList[1].onReady({ target: playerB });
+    });
+    playerA.seekTo.mockClear();
+    playerB.seekTo.mockClear();
+
+    // Participant A tracks authoritative time smoothly; Participant B starts 6s behind
+    playerA.getCurrentTime.mockImplementation(() => 10 + (Date.now() - startTs) / 1000);
+    playerB.getCurrentTime.mockReturnValue(4);
+    playerB.seekTo.mockImplementation((target: number) => {
+      playerB.getCurrentTime.mockImplementation(() => target);
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+
+    // Participant A never needed a hard seek; Participant B corrected once to ~11s
+    expect(playerA.seekTo).not.toHaveBeenCalled();
+    expect(playerB.seekTo).toHaveBeenCalledTimes(1);
+    expect(Math.abs(playerA.getCurrentTime() - playerB.getCurrentTime())).toBeLessThanOrEqual(2.5);
   });
 });

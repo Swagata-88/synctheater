@@ -16,6 +16,19 @@ interface UseRoomInvitationsOptions {
   roomId?: string;
 }
 
+export function isUsableInvitation(inv: any, now: number = Date.now()): boolean {
+  if (!inv || !inv.token || inv.isRevoked) {
+    return false;
+  }
+  if (inv.expiresAt && new Date(inv.expiresAt).getTime() <= now) {
+    return false;
+  }
+  if (inv.maxUses !== null && inv.maxUses !== undefined && Number(inv.usesCount ?? 0) >= Number(inv.maxUses)) {
+    return false;
+  }
+  return true;
+}
+
 export function useRoomInvitations({
   slug,
   inviteToken,
@@ -25,6 +38,8 @@ export function useRoomInvitations({
   const [activeInviteUrl, setActiveInviteUrl] = useState<string>('');
   const [invitationsList, setInvitationsList] = useState<any[]>([]);
   const [inviteCopiedToast, setInviteCopiedToast] = useState(false);
+  const [isLoadingInvite, setIsLoadingInvite] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
 
   useEffect(() => {
     if (inviteToken) {
@@ -32,25 +47,52 @@ export function useRoomInvitations({
     }
   }, [slug, inviteToken]);
 
-  const loadInvitations = useCallback(async () => {
-    if (!slug) return;
+  const loadInvitations = useCallback(async (): Promise<string | null> => {
+    if (!slug) return null;
+    setIsLoadingInvite(true);
+    setInviteError(null);
     try {
       const res = await listRoomInvitations(slug);
       setInvitationsList(res.invitations || []);
-      const active = res.invitations?.find((inv) => !inv.isRevoked);
+      const active = res.invitations?.find((inv) => isUsableInvitation(inv));
       if (active) {
-        setActiveInviteUrl(active.inviteUrl || generateInviteUrl(slug, active.token));
+        const url = active.inviteUrl || generateInviteUrl(slug, active.token);
+        setActiveInviteUrl(url);
+        return url;
       } else if (isOwnerOrMod) {
         const newInv = await createRoomInvitation(slug);
-        setActiveInviteUrl(
-          newInv.invitation.inviteUrl || generateInviteUrl(slug, newInv.invitation.token)
-        );
-        setInvitationsList([newInv.invitation]);
+        const url = newInv.invitation.inviteUrl || generateInviteUrl(slug, newInv.invitation.token);
+        setActiveInviteUrl(url);
+        setInvitationsList([newInv.invitation, ...(res.invitations || [])]);
+        return url;
       }
-    } catch (err) {
+      setActiveInviteUrl('');
+      return null;
+    } catch (err: any) {
       console.warn('Could not load invitations:', err);
+      setActiveInviteUrl('');
+      setInviteError(err?.message || 'Failed to load or generate invitation link.');
+      return null;
+    } finally {
+      setIsLoadingInvite(false);
     }
   }, [slug, isOwnerOrMod]);
+
+  const ensureInviteUrl = useCallback(async (): Promise<string | null> => {
+    if (activeInviteUrl && activeInviteUrl.includes('invite=')) {
+      return activeInviteUrl;
+    }
+    if (inviteToken) {
+      const url = generateInviteUrl(slug, inviteToken);
+      setActiveInviteUrl(url);
+      return url;
+    }
+    if (!isOwnerOrMod) {
+      setInviteError('Only the room host or moderators can generate invitation links.');
+      return null;
+    }
+    return loadInvitations();
+  }, [activeInviteUrl, inviteToken, slug, isOwnerOrMod, loadInvitations]);
 
   useEffect(() => {
     if (roomId && isOwnerOrMod) {
@@ -113,7 +155,10 @@ export function useRoomInvitations({
     activeInviteUrl,
     invitationsList,
     inviteCopiedToast,
+    isLoadingInvite,
+    inviteError,
     loadInvitations,
+    ensureInviteUrl,
     handleCopyInviteUrl,
     handleCreateNewInvitation,
     handleRevokeInvitation,

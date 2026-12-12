@@ -90,12 +90,25 @@ export function registerPlaybackHandlers(io: Server, socket: AuthenticatedSocket
         return socket.emit('ERROR', { message: resolved.notes || 'Unsupported video URL.' });
       }
 
-      const updatedState = stateManager.changeVideo(socket.roomId, {
-        provider: resolved.provider,
-        videoId: resolved.videoId,
-        videoUrl: resolved.originalUrl,
-        playbackMode: resolved.playbackMode,
+      // Persist room video selection before updating state or broadcasting SYNC_STATE
+      // so subsequent Drive playback-token/stream requests never race against DB writes.
+      await db.updateRoom(socket.roomId, {
+        currentProvider: resolved.provider,
+        currentVideoId: resolved.videoId,
+        currentVideoUrl: resolved.originalUrl,
+        isEmergencyPaused: false,
       });
+
+      const updatedState = stateManager.changeVideo(
+        socket.roomId,
+        {
+          provider: resolved.provider,
+          videoId: resolved.videoId,
+          videoUrl: resolved.originalUrl,
+          playbackMode: resolved.playbackMode,
+        },
+        { skipDbPersist: true }
+      );
 
       const snapshot = stateManager.getSnapshot(updatedState);
       io.to(`room:${socket.roomSlug}`).emit('SYNC_STATE', snapshot);

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { getSocket } from '../lib/socket';
 import { apiRequest } from '../lib/api';
@@ -72,21 +72,33 @@ export function useRoomSocket({ slug, inviteToken, user }: UseRoomSocketOptions)
   const [emergencyFeedback, setEmergencyFeedback] = useState<string | null>(null);
   const [emergencyError, setEmergencyError] = useState<string | null>(null);
 
+  const inviteTokenRef = useRef(inviteToken);
+  inviteTokenRef.current = inviteToken;
+  const routerRef = useRef(router);
+  routerRef.current = router;
+
   useEffect(() => {
-    if (!slug || !user) return;
+    const userId = user?.id;
+    if (!slug || !userId) return;
+
+    let hasConnectedOnce = socket.connected;
+
+    // Emit RECONNECT_ROOM only on genuine reconnections after the initial connect
+    const handleReconnect = () => {
+      if (!hasConnectedOnce) {
+        hasConnectedOnce = true;
+        return;
+      }
+      socket.emit('RECONNECT_ROOM', { roomSlug: slug, inviteToken: inviteTokenRef.current });
+    };
+    socket.on('connect', handleReconnect);
 
     if (!socket.connected) {
       socket.connect();
     }
 
-    // Emit initial join event with inviteToken
-    socket.emit('JOIN_ROOM', { roomSlug: slug, inviteToken });
-
-    // Handle automatic low-level transport reconnection
-    const handleReconnect = () => {
-      socket.emit('RECONNECT_ROOM', { roomSlug: slug, inviteToken });
-    };
-    socket.on('connect', handleReconnect);
+    // Emit one initial JOIN_ROOM event with inviteToken when present
+    socket.emit('JOIN_ROOM', { roomSlug: slug, inviteToken: inviteTokenRef.current });
 
     socket.on('INITIAL_ROOM_STATE', (data) => {
       setAccessDenied({ status: false });
@@ -213,7 +225,7 @@ export function useRoomSocket({ slug, inviteToken, user }: UseRoomSocketOptions)
       socket.off('KICKED_FROM_ROOM');
       socket.off('ERROR');
     };
-  }, [slug, user, inviteToken, router, socket]);
+  }, [slug, user?.id, socket]);
 
   // Sync actions
   const handlePlay = useCallback(() => {

@@ -7,9 +7,25 @@ import { checkControlPermission } from './playback.handler';
 
 export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
   // Helper for joining or reconnecting to a room
-  const handleJoinOrReconnect = async (roomSlug: string, inviteToken?: string) => {
+  const handleJoinOrReconnect = async (
+    operation: 'join_room' | 'reconnect_room',
+    roomSlug: string,
+    inviteToken?: string
+  ) => {
+    const logRoomAuth = (outcome: 'authorized' | 'denied', code: string) => {
+      console.info('[RoomAuth]', {
+        operation,
+        roomSlug,
+        userId: socket.user?.userId || null,
+        hasInviteToken: Boolean(inviteToken && inviteToken.trim()),
+        outcome,
+        code,
+      });
+    };
+
     // 1. Enforce authentication: All rooms are private
     if (!socket.user) {
+      logRoomAuth('denied', 'UNAUTHENTICATED');
       return socket.emit('ERROR', {
         message: 'Authentication required. Please sign in to access private watch rooms.',
         code: 'UNAUTHENTICATED',
@@ -18,10 +34,12 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
 
     const room = await db.findRoomBySlug(roomSlug);
     if (!room) {
+      logRoomAuth('denied', 'NOT_FOUND');
       return socket.emit('ERROR', { message: 'Watch room not found.', code: 'NOT_FOUND' });
     }
 
     if (room.status === 'CLOSED') {
+      logRoomAuth('denied', 'ROOM_CLOSED');
       return socket.emit('ERROR', {
         message: 'This watch room has been closed by the host.',
         code: 'ROOM_CLOSED',
@@ -35,6 +53,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
     // 2. Enforce private room membership or invitation authorization
     if (!isOwner && !existingParticipant) {
       if (!inviteToken) {
+        logRoomAuth('denied', 'INVITE_REQUIRED');
         return socket.emit('ERROR', {
           message: 'Access denied: This room is private. A valid invitation link is required.',
           code: 'INVITE_REQUIRED',
@@ -43,6 +62,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
 
       const validation = await db.findInvitationByToken(inviteToken);
       if (!validation || validation.roomId !== room.id) {
+        logRoomAuth('denied', 'INVALID_INVITE');
         return socket.emit('ERROR', {
           message: 'Access denied: Invalid invitation token.',
           code: 'INVALID_INVITE',
@@ -50,6 +70,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       }
 
       if (validation.isRevoked) {
+        logRoomAuth('denied', 'INVITE_REVOKED');
         return socket.emit('ERROR', {
           message: 'Access denied: This invitation has been revoked.',
           code: 'INVITE_REVOKED',
@@ -57,6 +78,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       }
 
       if (validation.expiresAt && new Date(validation.expiresAt).getTime() < Date.now()) {
+        logRoomAuth('denied', 'INVITE_EXPIRED');
         return socket.emit('ERROR', {
           message: 'Access denied: This invitation has expired.',
           code: 'INVITE_EXPIRED',
@@ -64,6 +86,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       }
 
       if (validation.maxUses && validation.usesCount >= validation.maxUses) {
+        logRoomAuth('denied', 'INVITE_MAX_USES');
         return socket.emit('ERROR', {
           message: 'Access denied: This invitation has reached its maximum uses.',
           code: 'INVITE_MAX_USES',
@@ -73,6 +96,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       // Check room capacity
       const currentParticipants = await db.listParticipants(room.id);
       if (currentParticipants.length >= room.maxCapacity) {
+        logRoomAuth('denied', 'CAPACITY_REACHED');
         return socket.emit('ERROR', {
           message: 'Room has reached its maximum participant capacity.',
           code: 'CAPACITY_REACHED',
@@ -82,6 +106,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       // Atomically claim invitation use and add as authorized participant
       const claimed = await db.incrementInvitationUse(inviteToken);
       if (!claimed) {
+        logRoomAuth('denied', 'INVITE_MAX_USES');
         return socket.emit('ERROR', {
           message: 'Access denied: This invitation has reached its maximum uses or has expired.',
           code: 'INVITE_MAX_USES',
@@ -89,6 +114,8 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       }
       await db.addParticipant(room.id, userId, 'PARTICIPANT');
     }
+
+    logRoomAuth('authorized', isOwner ? 'OWNER' : existingParticipant ? 'EXISTING_MEMBER' : 'INVITE_ACCEPTED');
 
     socket.roomSlug = roomSlug;
     socket.roomId = room.id;
@@ -169,7 +196,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
   // 1. JOIN_ROOM
   socket.on('JOIN_ROOM', async (data: { roomSlug: string; inviteToken?: string }) => {
     try {
-      await handleJoinOrReconnect(data.roomSlug, data.inviteToken);
+      await handleJoinOrReconnect('join_room', data.roomSlug, data.inviteToken);
     } catch (err: any) {
       socket.emit('ERROR', { message: err.message || 'Failed to join room.' });
     }
@@ -178,7 +205,7 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
   // 2. RECONNECT_ROOM
   socket.on('RECONNECT_ROOM', async (data: { roomSlug: string; inviteToken?: string }) => {
     try {
-      await handleJoinOrReconnect(data.roomSlug, data.inviteToken);
+      await handleJoinOrReconnect('reconnect_room', data.roomSlug, data.inviteToken);
     } catch (err: any) {
       socket.emit('ERROR', { message: err.message || 'Failed to reconnect to room.' });
     }
