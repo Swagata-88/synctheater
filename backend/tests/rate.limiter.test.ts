@@ -1,7 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
-import { createRateLimiter } from '../src/modules/auth/rate.limiter';
+import {
+  createRateLimiter,
+  createAuthRateLimiter,
+  getAuthRateLimitMax,
+  passwordResetRateLimiter,
+} from '../src/modules/auth/rate.limiter';
 
 describe('Authentication Rate Limiting Middleware', () => {
   let app: express.Express;
@@ -223,6 +228,173 @@ describe('Railway Ingress Client IP Identification & Rate Limiting Security Test
 
       expect(blockedRes.status).toBe(429);
       expect(blockedRes.body.error).toBe('Rate limit reached');
+    } finally {
+      process.env.NODE_ENV = originalEnv;
+    }
+  });
+});
+
+describe('Environment-Specific Authentication Rate Limiting', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    passwordResetRateLimiter.reset();
+  });
+
+  it('resolves environment-specific auth rate-limit thresholds without weakening production or test', () => {
+    expect(getAuthRateLimitMax('development')).toBe(50);
+    expect(getAuthRateLimitMax('production')).toBe(10);
+    expect(getAuthRateLimitMax('test')).toBe(10);
+  });
+
+  it('permits 50 requests in development and blocks the 51st with HTTP 429', async () => {
+    const devLimiter = createAuthRateLimiter('development');
+    const app = express();
+    app.use(express.json());
+    app.post('/api/auth/register', devLimiter, (_req, res) => res.status(201).json({ success: true }));
+
+    for (let i = 1; i <= 50; i++) {
+      const res = await request(app).post('/api/auth/register');
+      expect(res.status).toBe(201);
+      expect(res.headers['x-ratelimit-limit']).toBe('50');
+      expect(res.headers['x-ratelimit-remaining']).toBe(String(50 - i));
+    }
+
+    const blocked = await request(app).post('/api/auth/register');
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error).toBe('Too many authentication attempts from this IP. Please try again later.');
+    expect(blocked.headers['x-ratelimit-remaining']).toBe('0');
+  });
+
+  it('shares the 50-request development limit across registration and login', async () => {
+    const devLimiter = createAuthRateLimiter('development');
+    const app = express();
+    app.use(express.json());
+    app.post('/api/auth/register', devLimiter, (_req, res) => res.status(201).json({ success: true }));
+    app.post('/api/auth/login', devLimiter, (_req, res) => res.status(200).json({ success: true }));
+
+    for (let i = 0; i < 25; i++) {
+      const regRes = await request(app).post('/api/auth/register');
+      expect(regRes.status).toBe(201);
+      const loginRes = await request(app).post('/api/auth/login');
+      expect(loginRes.status).toBe(200);
+    }
+
+    const blockedReg = await request(app).post('/api/auth/register');
+    expect(blockedReg.status).toBe(429);
+  });
+
+  it('enforces exactly 10 requests in production and blocks the 11th with HTTP 429', async () => {
+    const prodLimiter = createAuthRateLimiter('production');
+    const app = express();
+    app.use(express.json());
+    app.post('/api/auth/register', prodLimiter, (_req, res) => res.status(201).json({ success: true }));
+
+    for (let i = 1; i <= 10; i++) {
+      const res = await request(app).post('/api/auth/register');
+      expect(res.status).toBe(201);
+      expect(res.headers['x-ratelimit-limit']).toBe('10');
+      expect(res.headers['x-ratelimit-remaining']).toBe(String(10 - i));
+    }
+
+    const blocked = await request(app).post('/api/auth/register');
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error).toBe('Too many authentication attempts from this IP. Please try again later.');
+  });
+
+  it('keeps passwordResetRateLimiter unchanged at 5 requests per 15 minutes', async () => {
+    passwordResetRateLimiter.reset();
+    const app = express();
+    app.use(express.json());
+    app.post('/api/auth/forgot-password', passwordResetRateLimiter, (_req, res) => res.status(200).json({ success: true }));
+
+    for (let i = 1; i <= 5; i++) {
+      const res = await request(app).post('/api/auth/forgot-password');
+      expect(res.status).toBe(200);
+      expect(res.headers['x-ratelimit-limit']).toBe('5');
+    }
+
+    const blocked = await request(app).post('/api/auth/forgot-password');
+    expect(blocked.status).toBe(429);
+  });
+
+  it('preserves IP isolation across distinct clients under the development limiter', async () => {
+    const originalRailway = process.env.RAILWAY_ENVIRONMENT;
+    try {
+      process.env.RAILWAY_ENVIRONMENT = 'development';
+      const devLimiter = createAuthRateLimiter('development');
+      const app = express();
+      app.use(express.json());
+      app.post('/api/auth/register', devLimiter, (_req, res) => res.status(201).json({ success: true }));
+
+      for (let i = 0; i < 50; i++) {
+        const res = await request(app).post('/api/auth/register').set('x-real-ip', '198.51.100.41');
+        expect(res.status).toBe(201);
+      }
+      const blockedA = await request(app).post('/api/auth/register').set('x-real-ip', '198.51.100.41');
+      expect(blockedA.status).toBe(429);
+
+      const allowedB = await request(app).post('/api/auth/register').set('x-real-ip', '198.51.100.42');
+      expect(allowedB.status).toBe(201);
+    } finally {
+      if (originalRailway === undefined) {
+        delete process.env.RAILWAY_ENVIRONMENT;
+      } else {
+        process.env.RAILWAY_ENVIRONMENT = originalRailway;
+      }
+    }
+  });
+
+  it('resets quota after the 15-minute rate-limit window expires', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-29T00:00:00.000Z'));
+
+    const prodLimiter = createAuthRateLimiter('production');
+    const app = express();
+    app.use(express.json());
+    app.post('/api/auth/login', prodLimiter, (_req, res) => res.status(200).json({ success: true }));
+
+    for (let i = 0; i < 10; i++) {
+      const res = await request(app).post('/api/auth/login');
+      expect(res.status).toBe(200);
+    }
+    expect((await request(app).post('/api/auth/login')).status).toBe(429);
+
+    // Advance past the 15-minute window
+    vi.advanceTimersByTime(15 * 60 * 1000 + 1);
+
+    const afterExpiry = await request(app).post('/api/auth/login');
+    expect(afterExpiry.status).toBe(200);
+    expect(afterExpiry.headers['x-ratelimit-remaining']).toBe('9');
+  });
+
+  it('preserves test-environment bypass header behavior and rejects bypass in development', async () => {
+    const originalEnv = process.env.NODE_ENV;
+    const limiter = createAuthRateLimiter('production');
+    const app = express();
+    app.use(express.json());
+    app.post('/api/auth/login', limiter, (_req, res) => res.status(200).json({ success: true }));
+
+    try {
+      process.env.NODE_ENV = 'test';
+      for (let i = 0; i < 12; i++) {
+        const res = await request(app)
+          .post('/api/auth/login')
+          .set('x-bypass-rate-limit', 'true');
+        expect(res.status).toBe(200);
+      }
+
+      process.env.NODE_ENV = 'development';
+      limiter.reset();
+      for (let i = 0; i < 10; i++) {
+        const res = await request(app)
+          .post('/api/auth/login')
+          .set('x-bypass-rate-limit', 'true');
+        expect(res.status).toBe(200);
+      }
+      const devBlocked = await request(app)
+        .post('/api/auth/login')
+        .set('x-bypass-rate-limit', 'true');
+      expect(devBlocked.status).toBe(429);
     } finally {
       process.env.NODE_ENV = originalEnv;
     }

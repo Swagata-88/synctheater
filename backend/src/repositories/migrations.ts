@@ -154,6 +154,33 @@ export async function runPostgresMigrations(pool: Pool): Promise<void> {
       transfer_type VARCHAR(30) DEFAULT 'VOLUNTARY'
     );
 
+    -- Encrypted Host Google Drive OAuth Authorizations (Stage 4.2)
+    CREATE TABLE IF NOT EXISTS google_drive_authorizations (
+      user_id VARCHAR(64) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      encrypted_access_token TEXT NOT NULL,
+      encrypted_refresh_token TEXT,
+      expires_at BIGINT NOT NULL,
+      scope TEXT NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    -- PostgreSQL-backed Single-Use OAuth PKCE Transactions (Stage 4.2.2)
+    CREATE TABLE IF NOT EXISTS google_drive_oauth_transactions (
+      state VARCHAR(128) PRIMARY KEY,
+      user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      encrypted_code_verifier TEXT NOT NULL,
+      expires_at BIGINT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_drive_oauth_tx_expires ON google_drive_oauth_transactions(expires_at);
+
+    -- Shared Distributed Rate Limit Buckets (Stage 4.2.2)
+    CREATE TABLE IF NOT EXISTS drive_rate_limits (
+      bucket_key VARCHAR(255) PRIMARY KEY,
+      count INT NOT NULL,
+      reset_at BIGINT NOT NULL
+    );
+
     -- Production Performance & Query Optimization Indexes
     CREATE INDEX IF NOT EXISTS idx_rooms_slug ON rooms(slug);
     CREATE INDEX IF NOT EXISTS idx_rooms_owner_id ON rooms(owner_id);

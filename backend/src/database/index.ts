@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { Pool, PoolConfig } from 'pg';
 import { config } from '../config';
 import {
   User,
@@ -36,6 +36,7 @@ export class DatabaseService {
   private static instance: DatabaseService;
   private pool: Pool | null = null;
   private isPostgresConnected = false;
+  private closingPromise: Promise<void> | null = null;
   private fallbackStorage: FallbackStorage;
   private inMemoryDb: InMemoryDbState;
 
@@ -46,6 +47,14 @@ export class DatabaseService {
   public readonly invitations: InvitationRepository;
   public readonly chat: ChatRepository;
   public readonly history: HistoryRepository;
+
+  public getPool(): Pool | null {
+    return this.pool;
+  }
+
+  public isPostgres(): boolean {
+    return this.isPostgresConnected;
+  }
 
   private constructor() {
     this.fallbackStorage = new FallbackStorage();
@@ -69,29 +78,76 @@ export class DatabaseService {
     return DatabaseService.instance;
   }
 
-  public async initialize(): Promise<void> {
-    try {
-      this.pool = new Pool({
-        connectionString: config.database.url,
-        connectionTimeoutMillis: 3000,
-      });
+  public buildPoolConfig(): PoolConfig {
+    return {
+      connectionString: config.database.url,
+      connectionTimeoutMillis: config.database.connectionTimeoutMillis,
+      statement_timeout: config.database.statementTimeoutMillis,
+      idle_in_transaction_session_timeout: config.database.idleInTransactionSessionTimeoutMillis,
+      query_timeout: config.database.queryTimeoutMillis,
+    };
+  }
 
-      const client = await this.pool.connect();
-      this.isPostgresConnected = true;
-      client.release();
+  public attachPoolErrorHandler(pool: Pool): void {
+    // Ensure at most one error listener per pool instance; never log credentials or SQL params
+    if (pool.listenerCount('error') > 0) return;
+    pool.on('error', (err: any) => {
+      const code = err?.code ? String(err.code) : 'UNKNOWN';
+      const message = err?.message ? String(err.message) : 'Unexpected PostgreSQL idle client error';
+      console.error('[Database:PoolError]', { code, message });
+    });
+  }
+
+  public async initialize(): Promise<void> {
+    if (this.pool && this.isPostgresConnected) {
+      return;
+    }
+    const createdPool = new Pool(this.buildPoolConfig());
+    this.attachPoolErrorHandler(createdPool);
+    this.pool = createdPool;
+
+    try {
+      const client = await createdPool.connect();
+      try {
+        this.isPostgresConnected = true;
+      } finally {
+        client.release();
+      }
       console.log('[Database] Connected to PostgreSQL successfully.');
 
-      await runPostgresMigrations(this.pool);
+      await runPostgresMigrations(createdPool);
     } catch (err: any) {
-      this.isPostgresConnected = false;
-      this.pool = null;
-      if (config.env === 'production') {
+      await this.close().catch((closeErr) => {
+        console.error('[Database] Failed to close pool after initialization error:', {
+          message: closeErr?.message || String(closeErr),
+        });
+      });
+      if (config.env === 'production' || process.env.NODE_ENV === 'production') {
         throw new Error(
           `[Database Exception] Fatal PostgreSQL connection failure in production: ${err.message}. Local fallback storage is strictly disabled in production mode.`
         );
       }
       console.warn('[Database] PostgreSQL connection failed, operating with persistent local fallback.');
     }
+  }
+
+  public async close(): Promise<void> {
+    if (this.closingPromise) {
+      return this.closingPromise;
+    }
+    const poolToClose = this.pool;
+    this.pool = null;
+    this.isPostgresConnected = false;
+    if (!poolToClose) {
+      return;
+    }
+
+    this.closingPromise = poolToClose
+      .end()
+      .finally(() => {
+        this.closingPromise = null;
+      });
+    return this.closingPromise;
   }
 
   // --- USER OPERATIONS ---

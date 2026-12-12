@@ -146,12 +146,34 @@ export function createRateLimiter(options: {
   return middleware as RateLimiterMiddleware;
 }
 
-// 10 attempts per 15 minutes for sensitive authentication endpoints
-export const authRateLimiter = createRateLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  message: 'Too many authentication attempts from this IP. Please try again later.',
-});
+const AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_RATE_LIMIT_MAX_PRODUCTION = 10;
+const AUTH_RATE_LIMIT_MAX_DEVELOPMENT = 50;
+
+/**
+ * Resolves the authentication rate-limit maximum attempts for the given environment.
+ * Development permits 50 attempts per 15 minutes for multi-browser testing;
+ * production and test environments retain the strict 10-attempt limit.
+ */
+export function getAuthRateLimitMax(env: string = config.env): number {
+  return env === 'development'
+    ? AUTH_RATE_LIMIT_MAX_DEVELOPMENT
+    : AUTH_RATE_LIMIT_MAX_PRODUCTION;
+}
+
+/**
+ * Creates an authentication rate limiter configured for the target environment.
+ */
+export function createAuthRateLimiter(env: string = config.env): RateLimiterMiddleware {
+  return createRateLimiter({
+    windowMs: AUTH_RATE_LIMIT_WINDOW_MS,
+    max: getAuthRateLimitMax(env),
+    message: 'Too many authentication attempts from this IP. Please try again later.',
+  });
+}
+
+// 50 attempts per 15 minutes in development; 10 attempts per 15 minutes in production/test
+export const authRateLimiter = createAuthRateLimiter();
 
 // 5 attempts per 15 minutes for password reset requests to prevent brute force and spam
 export const passwordResetRateLimiter = createRateLimiter({
