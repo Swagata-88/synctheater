@@ -20,6 +20,8 @@ out/
 .env.test
 .env.production
 .env.staging
+.env.backup*
+*.env.backup*
 !.env.example
 !**/.env.example
 
@@ -28,6 +30,7 @@ out/
 *.sqlite-journal
 postgres_data/
 backend/data/*.json
+backend/data/*.json.backup*
 !backend/data/.gitkeep
 data/*.json
 !data/.gitkeep

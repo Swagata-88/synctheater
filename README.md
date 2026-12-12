@@ -17,9 +17,9 @@ Unlike basic screen-sharing applications, SYNCTHEATER coordinates playback event
    - Late-join synchronization: new arrivals automatically catch up to the current room video and playback state.
 
 2. **Universal Video Provider Architecture**
-   - **YouTube**: Full support for standard URLs, short links (`youtu.be`), and YouTube Shorts with the official IFrame Player API.
+   - **YouTube**: Full support for standard URLs, short links (`youtu.be`), YouTube Shorts, and LIVE/VOD classification with the official IFrame Player API.
    - **Direct Video Streams**: HTML5 MP4, WebM, and adaptive bitrate HTTP Live Streaming (**HLS .m3u8**) via HLS.js.
-   - **Google Drive**: Sharing link detection and preview/media playback compatibility.
+   - **Google Drive**: OAuth 2.0 PKCE + Google Picker integration, encrypted token storage, authorized Range-based native HTML5 streaming with concurrency/rate guards, and iframe preview fallback.
    - Extensible `VideoProvider` abstraction layer for adding new platforms without altering the sync core.
 
 3. **Strict Private Rooms & Cryptographic Invitations**
@@ -63,7 +63,7 @@ The codebase is organized into small, focused, maintainable modules following st
   - `src/components/dashboard/`: Dashboard room cards and creation dialogs (`RoomCard`, `CreateRoomModal`, `QuickJoinCard`).
   - `src/components/livekit/`: WebRTC lounge and `ParticipantTile`.
 
-For in-depth details, see [ARCHITECTURE.md](file:///data/user/0/com.agy/files/SYNCTHEATER/ARCHITECTURE.md), [CONTRIBUTING.md](file:///data/user/0/com.agy/files/SYNCTHEATER/CONTRIBUTING.md), and [CODE_STYLE.md](file:///data/user/0/com.agy/files/SYNCTHEATER/CODE_STYLE.md).
+For in-depth details, see [ARCHITECTURE.md](./ARCHITECTURE.md), [CONTRIBUTING.md](./CONTRIBUTING.md), and [CODE_STYLE.md](./CODE_STYLE.md).
 
 ---
 
@@ -76,13 +76,13 @@ npm install
 
 ### 2. Configure Environment
 ```bash
-cp .env.example backend/.env
-cp .env.example frontend/.env.local
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env.local
 ```
 
 ### 3. Start Development Servers
 ```bash
-# Terminal 1: Backend API & WebSocket Server (Port 4000)
+# Terminal 1: Backend API & WebSocket Server (Port 8000)
 cd backend && npm run dev
 
 # Terminal 2: Frontend Next.js Client (Port 3000)
@@ -96,9 +96,9 @@ Visit `http://localhost:3000` (or your device's LAN IP) to create a private thea
 ## 🧪 Testing
 
 ```bash
-# Run backend tests (52 tests across 9 test suites)
+# Run backend tests
 cd backend && npm test
 
-# Run frontend tests (31 tests across 5 test suites)
+# Run frontend tests
 cd frontend && npm test
 ```
