@@ -3,6 +3,7 @@ import { db } from '../../database';
 import { BroadcastStatus, PlaybackMode } from '../../database/types';
 import { stateManager } from '../state.manager';
 import { videoService } from '../../modules/video/video.service';
+import { isAccountRestrictedForConsent } from '../../modules/auth/age.service';
 import { AuthenticatedSocket } from '../types';
 
 const VALID_PLAYBACK_MODES = new Set<PlaybackMode>(['VOD', 'LIVE']);
@@ -17,11 +18,19 @@ const VALID_BROADCAST_STATUSES = new Set<BroadcastStatus>([
 
 export async function checkControlPermission(roomId: string, userId?: string): Promise<boolean> {
   if (!userId) return false;
-  const room = await db.findRoomById(roomId);
-  if (!room) return false;
-  if (room.ownerId === userId) return true;
-  const part = await db.findParticipant(roomId, userId);
-  return part?.role === 'OWNER' || part?.role === 'MODERATOR';
+  try {
+    const user = await db.findUserById(userId);
+    if (!user || isAccountRestrictedForConsent(user)) {
+      return false;
+    }
+    const room = await db.findRoomById(roomId);
+    if (!room) return false;
+    if (room.ownerId === userId) return true;
+    const part = await db.findParticipant(roomId, userId);
+    return part?.role === 'OWNER' || part?.role === 'MODERATOR';
+  } catch {
+    return false;
+  }
 }
 
 export function registerPlaybackHandlers(io: Server, socket: AuthenticatedSocket) {

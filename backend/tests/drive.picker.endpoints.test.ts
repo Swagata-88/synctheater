@@ -6,10 +6,23 @@ import { GoogleDriveOAuthService } from '../src/modules/video/drive.oauth.servic
 import { videoRouter } from '../src/modules/video/video.controller';
 import { googleDriveApiMediaProvider } from '../src/modules/video/drive.api.provider';
 import { authService } from '../src/modules/auth/auth.service';
+import { db } from '../src/database';
 
 describe('Phase 17.5.2: Google Picker Token & File Validation Endpoints', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(db, 'findUserById').mockResolvedValue({
+      id: 'user-1',
+      email: 'u@example.com',
+      username: 'u1',
+      passwordHash: 'hash',
+      role: 'USER',
+      emailVerified: true,
+      ageBand: 'AGE_18_PLUS',
+      consentStatus: 'NOT_REQUIRED',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
   });
 
   it('GET /api/auth/google-drive/picker-token requires authentication and returns short-lived accessToken', async () => {

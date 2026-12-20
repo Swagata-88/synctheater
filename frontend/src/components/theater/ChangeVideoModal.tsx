@@ -75,11 +75,13 @@ export function ChangeVideoModal({
 
   const handleBrowseGoogleDrive = async () => {
     setDriveError(null);
-    const apiKey = process.env.NEXT_PUBLIC_GOOGLE_API_KEY || '';
-    const appId = process.env.NEXT_PUBLIC_GOOGLE_APP_ID || undefined;
+    const apiKey = (process.env.NEXT_PUBLIC_GOOGLE_API_KEY || '').trim();
+    const appId = (process.env.NEXT_PUBLIC_GOOGLE_APP_ID || '').trim() || undefined;
 
     if (!apiKey) {
-      setDriveError('Google Picker API key is not configured.');
+      setDriveError(
+        'Google Picker API key (NEXT_PUBLIC_GOOGLE_API_KEY) is not configured in this build.'
+      );
       return;
     }
 

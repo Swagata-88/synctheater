@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { videoService } from './video.service';
-import { authenticate, AuthenticatedRequest } from '../auth/auth.middleware';
+import { authenticate, AuthenticatedRequest, requireEligibleConsent } from '../auth/auth.middleware';
 import {
   authenticateDriveMediaRequest,
   drivePlaybackTokenHandler,
@@ -46,6 +46,7 @@ videoRouter.post('/resolve', (req: Request, res: Response) => {
 videoRouter.post(
   '/drive/:roomSlug/:fileId/playback-token',
   authenticate,
+  requireEligibleConsent,
   playbackTokenRateLimiter,
   drivePlaybackTokenHandler
 );
@@ -62,6 +63,7 @@ videoRouter.get(
 videoRouter.post(
   '/drive/validate',
   authenticate,
+  requireEligibleConsent,
   playbackTokenRateLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.user?.userId;

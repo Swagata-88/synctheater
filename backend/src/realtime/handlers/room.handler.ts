@@ -2,8 +2,9 @@ import { Server } from 'socket.io';
 import { db } from '../../database';
 import { stateManager } from '../state.manager';
 import { AuthenticatedSocket } from '../types';
-import { activePresence, getOrCreatePresence, kickUserFromRoom } from './presence.manager';
+import { activePresence, assertSocketConsentEligible, getOrCreatePresence, kickUserFromRoom } from './presence.manager';
 import { checkControlPermission } from './playback.handler';
+import { isAccountRestrictedForConsent } from '../../modules/auth/age.service';
 
 export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
   // Helper for joining or reconnecting to a room
@@ -23,12 +24,17 @@ export function registerRoomHandlers(io: Server, socket: AuthenticatedSocket) {
       });
     };
 
-    // 1. Enforce authentication: All rooms are private
-    if (!socket.user) {
-      logRoomAuth('denied', 'UNAUTHENTICATED');
+    // 1. Enforce authentication & consent eligibility: All rooms are private
+    const eligibility = await assertSocketConsentEligible(socket);
+    if (!eligibility.eligible || !socket.user) {
+      const code = eligibility.eligible ? 'UNAUTHENTICATED' : eligibility.code;
+      const message = eligibility.eligible
+        ? 'Authentication required. Please sign in to access private watch rooms.'
+        : eligibility.message;
+      logRoomAuth('denied', code);
       return socket.emit('ERROR', {
-        message: 'Authentication required. Please sign in to access private watch rooms.',
-        code: 'UNAUTHENTICATED',
+        message,
+        code,
       });
     }
 

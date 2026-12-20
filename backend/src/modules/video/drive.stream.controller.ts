@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import type { AuthenticatedRequest } from '../auth/auth.middleware';
 import { config } from '../../config';
 import { db } from '../../database';
+import { getConsentRestrictionDetails, isAccountRestrictedForConsent } from '../auth/age.service';
 import {
   DriveAuthorizationStore,
   DriveMediaProvider,
@@ -24,6 +25,7 @@ import {
 export interface DriveStreamHandlerDeps {
   findRoomBySlug: typeof db.findRoomBySlug;
   findParticipant: typeof db.findParticipant;
+  findUserById?: typeof db.findUserById;
   driveProvider: DriveMediaProvider;
   authStore?: DriveAuthorizationStore;
   getMediaTokenSecret?: () => string;
@@ -186,6 +188,48 @@ export function createDriveStreamHandler(deps: DriveStreamHandlerDeps) {
         return res.status(403).json({ error: 'Room membership required.', code: 'FORBIDDEN' });
       }
 
+      // 4b. Re-verify current account & consent eligibility (blocks withdrawn/restricted ?mt= tokens)
+      if (deps.findUserById) {
+        let requestingUser;
+        let hostUser;
+        try {
+          requestingUser = await deps.findUserById(userId);
+          hostUser = isOwner ? requestingUser : await deps.findUserById(room.ownerId);
+        } catch (dbErr: any) {
+          console.error('[DriveStream] Consent eligibility check failed', {
+            userId,
+            roomSlug,
+            errorName: typeof dbErr?.name === 'string' ? dbErr.name : 'Error',
+          });
+          return res.status(503).json({
+            error: 'Unable to verify account eligibility at this time. Please try again later.',
+            code: 'SERVICE_UNAVAILABLE',
+          });
+        }
+        if (!requestingUser) {
+          return res.status(401).json({
+            error: 'Authentication required. User account not found.',
+            code: 'UNAUTHENTICATED',
+          });
+        }
+        if (isAccountRestrictedForConsent(requestingUser)) {
+          const details = getConsentRestrictionDetails(requestingUser);
+          return res.status(403).json({
+            error: details.message,
+            code: details.code,
+            ageBand: requestingUser.ageBand || 'UNVERIFIED',
+            consentStatus: requestingUser.consentStatus,
+          });
+        }
+        if (hostUser && isAccountRestrictedForConsent(hostUser)) {
+          const hostDetails = getConsentRestrictionDetails(hostUser);
+          return res.status(403).json({
+            error: 'Room host is not eligible to stream Google Drive media.',
+            code: hostDetails.code,
+          });
+        }
+      }
+
       // 5. Enforce room-authorized video pinning (arbitrary fileId is never authorized)
       if (room.currentProvider !== 'GOOGLE_DRIVE' || room.currentVideoId !== fileId) {
         return res.status(403).json({
@@ -332,6 +376,7 @@ export const drivePlaybackTokenHandler = createDrivePlaybackTokenHandler({
 export const driveStreamHandler = createDriveStreamHandler({
   findRoomBySlug: db.findRoomBySlug.bind(db),
   findParticipant: db.findParticipant.bind(db),
+  findUserById: db.findUserById.bind(db),
   driveProvider: googleDriveApiMediaProvider,
   authStore: driveAuthStore,
 });

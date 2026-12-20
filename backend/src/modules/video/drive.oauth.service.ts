@@ -169,7 +169,11 @@ export class GoogleDriveOAuthService {
     }
   }
 
-  public async disconnect(userId: string): Promise<void> {
+  public async disconnect(userId: string): Promise<{
+    hadStoredTokens: boolean;
+    localTokensDeleted: boolean;
+    upstreamRevoked: boolean;
+  }> {
     let tokens: DriveOAuthTokenSet | null = null;
     try {
       tokens = await this.store.getTokensForHost(userId);
@@ -178,19 +182,28 @@ export class GoogleDriveOAuthService {
     }
 
     const tokenToRevoke = tokens?.refreshToken || tokens?.accessToken;
+    const hadStoredTokens = Boolean(tokenToRevoke);
+    let upstreamRevoked = false;
+
     if (tokenToRevoke) {
       try {
-        await this.fetchFn(GOOGLE_REVOKE_ENDPOINT, {
+        const res = await this.fetchFn(GOOGLE_REVOKE_ENDPOINT, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({ token: tokenToRevoke }).toString(),
         });
+        upstreamRevoked = Boolean(res?.ok);
       } catch {
-        // Best-effort remote revocation; local deletion still proceeds
+        upstreamRevoked = false;
       }
     }
 
     await this.store.revokeTokensForHost(userId);
+    return {
+      hadStoredTokens,
+      localTokensDeleted: true,
+      upstreamRevoked,
+    };
   }
 
   public async getValidAccessToken(

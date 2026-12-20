@@ -68,16 +68,26 @@ export function loadGooglePickerApi(): Promise<void> {
       'script[src="https://apis.google.com/js/api.js"]'
     );
     if (existingScript) {
-      existingScript.addEventListener('load', loadPickerModule, { once: true });
-      existingScript.addEventListener(
-        'error',
-        () => {
-          gapiLoadPromise = null;
-          reject(new Error('Failed to load Google API script.'));
-        },
-        { once: true }
-      );
-      return;
+      if (existingScript.dataset.loadFailed === 'true') {
+        existingScript.remove();
+      } else {
+        existingScript.addEventListener('load', loadPickerModule, { once: true });
+        existingScript.addEventListener(
+          'error',
+          () => {
+            existingScript.dataset.loadFailed = 'true';
+            existingScript.remove();
+            gapiLoadPromise = null;
+            reject(
+              new Error(
+                'Failed to load Google API script. Check your network connection or content blockers.'
+              )
+            );
+          },
+          { once: true }
+        );
+        return;
+      }
     }
 
     const script = document.createElement('script');
@@ -86,8 +96,14 @@ export function loadGooglePickerApi(): Promise<void> {
     script.defer = true;
     script.onload = loadPickerModule;
     script.onerror = () => {
+      script.dataset.loadFailed = 'true';
+      script.remove();
       gapiLoadPromise = null;
-      reject(new Error('Failed to load Google API script.'));
+      reject(
+        new Error(
+          'Failed to load Google API script. Check your network connection or content blockers.'
+        )
+      );
     };
     document.head.appendChild(script);
   });
@@ -99,11 +115,17 @@ export async function openGoogleDriveVideoPicker(
   options: OpenGooglePickerOptions,
   loader: () => Promise<void> = loadGooglePickerApi
 ): Promise<GooglePickerResult> {
-  if (!options.accessToken) {
+  const accessToken = (options.accessToken || '').trim();
+  const apiKey = (options.apiKey || '').trim();
+  const appId = (options.appId || '').trim();
+
+  if (!accessToken) {
     throw new Error('Google Drive authorization token is required.');
   }
-  if (!options.apiKey) {
-    throw new Error('Google Picker API key (NEXT_PUBLIC_GOOGLE_API_KEY) is not configured.');
+  if (!apiKey) {
+    throw new Error(
+      'Google Picker API key (NEXT_PUBLIC_GOOGLE_API_KEY) is not configured in this build.'
+    );
   }
 
   await loader();
@@ -113,40 +135,50 @@ export async function openGoogleDriveVideoPicker(
     throw new Error('Google Picker API is unavailable.');
   }
 
-  return new Promise<GooglePickerResult>((resolve) => {
-    const view = new googlePicker.DocsView(googlePicker.ViewId.DOCS_VIDEOS)
-      .setIncludeFolders(true)
-      .setMimeTypes(SUPPORTED_PICKER_VIDEO_MIME_TYPES);
+  return new Promise<GooglePickerResult>((resolve, reject) => {
+    try {
+      const view = new googlePicker.DocsView(googlePicker.ViewId.DOCS_VIDEOS)
+        .setIncludeFolders(true)
+        .setMimeTypes(SUPPORTED_PICKER_VIDEO_MIME_TYPES);
 
-    const builder = new googlePicker.PickerBuilder()
-      .addView(view)
-      .setOAuthToken(options.accessToken)
-      .setDeveloperKey(options.apiKey)
-      .setTitle('Select a Google Drive Video')
-      .setCallback((data: any) => {
-        if (data?.action === googlePicker.Action.PICKED) {
-          const doc = data.docs?.[0];
-          const fileId = doc?.[googlePicker.Document.ID] || doc?.id;
-          if (!fileId) {
+      const builder = new googlePicker.PickerBuilder()
+        .addView(view)
+        .setOAuthToken(accessToken)
+        .setDeveloperKey(apiKey)
+        .setTitle('Select a Google Drive Video')
+        .setCallback((data: any) => {
+          if (data?.action === googlePicker.Action.PICKED) {
+            const doc = data.docs?.[0];
+            const fileId = doc?.[googlePicker.Document.ID] || doc?.id;
+            if (!fileId) {
+              resolve({ action: 'cancel' });
+              return;
+            }
+            resolve({
+              action: 'picked',
+              fileId: String(fileId),
+              name: doc?.[googlePicker.Document.NAME] || doc?.name,
+              mimeType: doc?.[googlePicker.Document.MIME_TYPE] || doc?.mimeType,
+            });
+          } else if (data?.action === googlePicker.Action.CANCEL) {
             resolve({ action: 'cancel' });
-            return;
           }
-          resolve({
-            action: 'picked',
-            fileId: String(fileId),
-            name: doc?.[googlePicker.Document.NAME] || doc?.name,
-            mimeType: doc?.[googlePicker.Document.MIME_TYPE] || doc?.mimeType,
-          });
-        } else if (data?.action === googlePicker.Action.CANCEL) {
-          resolve({ action: 'cancel' });
-        }
-      });
+        });
 
-    if (options.appId) {
-      builder.setAppId(options.appId);
+      if (appId) {
+        builder.setAppId(appId);
+      }
+
+      const picker = builder.build();
+      picker.setVisible(true);
+    } catch (err: any) {
+      reject(
+        new Error(
+          err?.message
+            ? `Failed to initialize Google Picker: ${err.message}`
+            : 'Failed to initialize Google Picker.'
+        )
+      );
     }
-
-    const picker = builder.build();
-    picker.setVisible(true);
   });
 }

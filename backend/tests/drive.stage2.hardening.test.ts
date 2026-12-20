@@ -38,6 +38,8 @@ describe('Phase 17.5.3 Stage 2: Backend Hardening', () => {
         email: `s2host_${Date.now()}@example.test`,
         username: `S2Host_${Date.now()}`,
         passwordHash: 'hash',
+        ageBand: 'AGE_18_PLUS',
+        consentStatus: 'NOT_REQUIRED',
       });
       const room = await db.createRoom({
         name: 'Stage 2 Sync Room',
@@ -110,6 +112,8 @@ describe('Phase 17.5.3 Stage 2: Backend Hardening', () => {
         email: `s2fail_${Date.now()}@example.test`,
         username: `S2Fail_${Date.now()}`,
         passwordHash: 'hash',
+        ageBand: 'AGE_18_PLUS',
+        consentStatus: 'NOT_REQUIRED',
       });
       const room = await db.createRoom({
         name: 'Stage 2 Fail Room',
@@ -161,6 +165,8 @@ describe('Phase 17.5.3 Stage 2: Backend Hardening', () => {
         email: `s2smfail_${Date.now()}@example.test`,
         username: `S2SmFail_${Date.now()}`,
         passwordHash: 'hash',
+        ageBand: 'AGE_18_PLUS',
+        consentStatus: 'NOT_REQUIRED',
       });
       const room = await db.createRoom({
         name: 'Stage 2 StateManager Fail Room',

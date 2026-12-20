@@ -197,6 +197,9 @@ describe('Phase 17.5.3 Stage 4: Synchronized Google Drive Playback & Token Renew
     );
 
     const video = (await screen.findByTestId('native-drive-video')) as HTMLVideoElement;
+    await waitFor(() => {
+      expect(typeof video.onloadedmetadata).toBe('function');
+    });
     fireEvent(video, new Event('loadedmetadata'));
     video.currentTime = 30;
 
@@ -347,6 +350,9 @@ describe('Phase 17.5.3 Stage 4: Synchronized Google Drive Playback & Token Renew
     );
 
     const video = (await screen.findByTestId('native-drive-video')) as HTMLVideoElement;
+    await waitFor(() => {
+      expect(typeof video.onloadedmetadata).toBe('function');
+    });
     fireEvent(video, new Event('loadedmetadata'));
     expect(video.currentTime).toBe(15);
 
@@ -450,5 +456,138 @@ describe('Phase 17.5.3 Stage 4: Synchronized Google Drive Playback & Token Renew
       vi.advanceTimersByTime(4000);
     });
     expect(currentTimeVal).toBeGreaterThan(25);
+  });
+
+  it('keeps Drive audio unmuted by default, preserves participant volume across source change, and unlocks muted autoplay', async () => {
+    vi.useFakeTimers();
+    (api.getStoredToken as any).mockReturnValue('jwt-token');
+    (api.fetchDrivePlaybackToken as any).mockResolvedValue({
+      mediaToken: 'mt_audio_1',
+      expiresInSeconds: 600,
+    });
+
+    const onAutoplayBlocked = vi.fn();
+    const { rerender } = render(
+      <VideoPlayer
+        roomSlug="cinema-one"
+        provider="GOOGLE_DRIVE"
+        videoId="driveAudioFile1"
+        videoUrl="https://drive.google.com/file/d/driveAudioFile1/view"
+        status="PLAYING"
+        currentPosition={0}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={false}
+        onAutoplayBlocked={onAutoplayBlocked}
+      />
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const video = screen.getByTestId('native-drive-video') as HTMLVideoElement;
+    let attempt = 0;
+    vi.spyOn(video, 'play').mockImplementation(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        const err: any = new Error('Autoplay blocked');
+        err.name = 'NotAllowedError';
+        return Promise.reject(err);
+      }
+      return Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent(video, new Event('loadedmetadata'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // NotAllowedError triggers muted fallback + unmute prompt
+    expect(onAutoplayBlocked).toHaveBeenCalledTimes(1);
+    expect(video.muted).toBe(true);
+    const unlockBtn = screen.getByTestId('unmute-autoplay-btn');
+    fireEvent.click(unlockBtn);
+    expect(video.muted).toBe(false);
+
+    // Participant (non-owner) can adjust volume & mute, and volume is preserved across video change
+    const slider = screen.getByTestId('video-volume-slider') as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '0.4' } });
+    expect(video.volume).toBeCloseTo(0.4, 2);
+    expect(video.muted).toBe(false);
+
+    rerender(
+      <VideoPlayer
+        roomSlug="cinema-one"
+        provider="GOOGLE_DRIVE"
+        videoId="driveAudioFile2"
+        videoUrl="https://drive.google.com/file/d/driveAudioFile2/view"
+        status="PAUSED"
+        currentPosition={5}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={2}
+        isOwnerOrMod={false}
+        onAutoplayBlocked={onAutoplayBlocked}
+      />
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const video2 = screen.getByTestId('native-drive-video') as HTMLVideoElement;
+    fireEvent(video2, new Event('loadedmetadata'));
+    expect(video2.volume).toBeCloseTo(0.4, 2);
+    expect(video2.muted).toBe(false);
+  });
+
+  it('warns and offers Drive Preview fallback when browser decodes zero audio bytes during playback', async () => {
+    vi.useFakeTimers();
+    (api.getStoredToken as any).mockReturnValue('jwt-token');
+    (api.fetchDrivePlaybackToken as any).mockResolvedValue({
+      mediaToken: 'mt_codec_1',
+      expiresInSeconds: 600,
+    });
+
+    render(
+      <VideoPlayer
+        roomSlug="cinema-one"
+        provider="GOOGLE_DRIVE"
+        videoId="driveCodecFile1"
+        videoUrl="https://drive.google.com/file/d/driveCodecFile1/view"
+        status="PLAYING"
+        currentPosition={2}
+        playbackRate={1}
+        lastServerTimestamp={Date.now()}
+        sequenceNumber={1}
+        isOwnerOrMod={true}
+      />
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const video = screen.getByTestId('native-drive-video') as HTMLVideoElement;
+    vi.spyOn(video, 'play').mockResolvedValue(undefined);
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => false });
+    Object.defineProperty(video, 'readyState', { configurable: true, get: () => 4 });
+    Object.defineProperty(video, 'webkitAudioDecodedByteCount', {
+      configurable: true,
+      get: () => 0,
+    });
+
+    fireEvent(video, new Event('loadedmetadata'));
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+
+    expect(screen.getByTestId('audio-codec-warning')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('switch-drive-preview-audio-btn'));
+    expect(screen.getByText(/Google Drive Preview:/i)).toBeTruthy();
   });
 });

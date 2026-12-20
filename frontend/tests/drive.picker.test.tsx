@@ -33,6 +33,7 @@ describe('Phase 17.5.2: Google Drive Picker & Room Integration', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     cleanup();
     process.env.NEXT_PUBLIC_GOOGLE_API_KEY = origApiKey;
     process.env.NEXT_PUBLIC_GOOGLE_APP_ID = origAppId;
@@ -226,6 +227,86 @@ describe('Phase 17.5.2: Google Drive Picker & Room Integration', () => {
 
       const switchBtn = screen.getByText('Switch Video') as HTMLButtonElement;
       expect(switchBtn.disabled).toBe(true);
+    });
+
+    it('detects missing or whitespace-only NEXT_PUBLIC_GOOGLE_API_KEY without calling token API', async () => {
+      process.env.NEXT_PUBLIC_GOOGLE_API_KEY = '   ';
+      (api.getStoredToken as any).mockReturnValue('jwt-token');
+      (api.fetchGoogleDriveStatus as any).mockResolvedValue({
+        configured: true,
+        connected: true,
+      });
+
+      render(<ChangeVideoModal isOpen={true} onClose={vi.fn()} onSubmitVideo={vi.fn()} />);
+
+      await waitFor(() => expect(screen.getByTestId('browse-google-drive-btn')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('browse-google-drive-btn'));
+
+      await waitFor(() => {
+        const msg = screen.getByTestId('drive-picker-error').textContent || '';
+        expect(msg).toContain('NEXT_PUBLIC_GOOGLE_API_KEY');
+        expect(msg).toContain('not configured');
+      });
+      expect(api.fetchGoogleDrivePickerToken).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes Google API script load failure from missing API key', async () => {
+      (api.getStoredToken as any).mockReturnValue('jwt-token');
+      (api.fetchGoogleDriveStatus as any).mockResolvedValue({
+        configured: true,
+        connected: true,
+      });
+      (api.fetchGoogleDrivePickerToken as any).mockResolvedValue({ accessToken: 'ya29.picker' });
+      vi.spyOn(pickerLib, 'openGoogleDriveVideoPicker').mockRejectedValue(
+        new Error('Failed to load Google API script. Check your network connection or content blockers.')
+      );
+
+      render(<ChangeVideoModal isOpen={true} onClose={vi.fn()} onSubmitVideo={vi.fn()} />);
+
+      await waitFor(() => expect(screen.getByTestId('browse-google-drive-btn')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('browse-google-drive-btn'));
+
+      await waitFor(() => {
+        const msg = screen.getByTestId('drive-picker-error').textContent || '';
+        expect(msg).toContain('Failed to load Google API script');
+        expect(msg).not.toContain('not configured');
+      });
+    });
+
+    it('rejects cleanly when Google Picker builder throws during initialization', async () => {
+      (window as any).google = {
+        picker: {
+          ViewId: { DOCS_VIDEOS: 'DOCS_VIDEOS' },
+          Action: { PICKED: 'picked', CANCEL: 'cancel' },
+          Document: { ID: 'id', NAME: 'name', MIME_TYPE: 'mimeType' },
+          DocsView: vi.fn(function () {
+            return {
+              setIncludeFolders: vi.fn().mockReturnThis(),
+              setMimeTypes: vi.fn().mockReturnThis(),
+            };
+          }),
+          PickerBuilder: vi.fn(function () {
+            return {
+              addView: vi.fn().mockReturnThis(),
+              setOAuthToken: vi.fn().mockReturnThis(),
+              setDeveloperKey: vi.fn().mockReturnThis(),
+              setTitle: vi.fn().mockReturnThis(),
+              setAppId: vi.fn().mockReturnThis(),
+              setCallback: vi.fn().mockReturnThis(),
+              build: vi.fn(() => {
+                throw new Error('Invalid developer key or referrer');
+              }),
+            };
+          }),
+        },
+      };
+
+      await expect(
+        openGoogleDriveVideoPicker(
+          { accessToken: 'access-tok', apiKey: 'bad-key', appId: '999888' },
+          async () => {}
+        )
+      ).rejects.toThrow('Failed to initialize Google Picker: Invalid developer key or referrer');
     });
   });
 });

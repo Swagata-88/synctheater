@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Readable } from 'stream';
 import type { Request, Response } from 'express';
 
@@ -28,6 +29,23 @@ export interface DriveVideoMetadata {
   mimeType: string;
   sizeBytes: number;
   canDownload: boolean;
+  md5Checksum?: string;
+  modifiedTime?: string;
+  headRevisionId?: string;
+}
+
+export function buildDriveSourceFingerprint(metadata: DriveVideoMetadata): string {
+  const versionParts: string[] = [];
+  if (metadata.headRevisionId) versionParts.push(`rev=${metadata.headRevisionId}`);
+  if (metadata.md5Checksum) versionParts.push(`md5=${metadata.md5Checksum}`);
+  if (metadata.modifiedTime) versionParts.push(`mod=${metadata.modifiedTime}`);
+
+  const base =
+    versionParts.length > 0
+      ? `ver:${metadata.fileId}:${metadata.sizeBytes}:${versionParts.join(':')}`
+      : `fallback:${metadata.fileId}:${metadata.sizeBytes}:${metadata.mimeType}:${metadata.name}`;
+
+  return crypto.createHash('sha256').update(base).digest('hex');
 }
 
 export interface ParsedByteRange {

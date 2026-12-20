@@ -206,9 +206,11 @@ describe('Phase 17.5.3: Drive Native Readiness & Timeout Recovery', () => {
       />
     );
 
-    // Flush microtasks for fetchDrivePlaybackToken resolution
+    // Flush microtasks & effect attachment for fetchDrivePlaybackToken resolution
     await vi.waitFor(() => {
-      expect(screen.getByTestId('native-drive-video')).toBeTruthy();
+      const el = screen.getByTestId('native-drive-video') as HTMLVideoElement;
+      expect(el).toBeTruthy();
+      expect(typeof el.onstalled).toBe('function');
     });
 
     const video = screen.getByTestId('native-drive-video') as HTMLVideoElement;
@@ -252,7 +254,10 @@ describe('Phase 17.5.3: Drive Native Readiness & Timeout Recovery', () => {
     );
 
     await vi.waitFor(() => {
-      expect(screen.getByTestId('native-drive-video')).toBeTruthy();
+      const el = screen.getByTestId('native-drive-video') as HTMLVideoElement;
+      expect(el).toBeTruthy();
+      expect(typeof el.onstalled).toBe('function');
+      expect(typeof el.onloadedmetadata).toBe('function');
     });
     const video = screen.getByTestId('native-drive-video') as HTMLVideoElement;
 
@@ -291,7 +296,10 @@ describe('Phase 17.5.3: Drive Native Readiness & Timeout Recovery', () => {
     );
 
     await vi.waitFor(() => {
-      expect(screen.getByTestId('native-drive-video')).toBeTruthy();
+      const el = screen.getByTestId('native-drive-video') as HTMLVideoElement;
+      expect(el).toBeTruthy();
+      expect(typeof el.onstalled).toBe('function');
+      expect(typeof el.onloadedmetadata).toBe('function');
     });
 
     // Switch to DIRECT before timeout fires

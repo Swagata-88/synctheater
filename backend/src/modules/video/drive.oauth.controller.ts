@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { authenticate, AuthenticatedRequest } from '../auth/auth.middleware';
+import { authenticate, AuthenticatedRequest, requireEligibleConsent } from '../auth/auth.middleware';
 import { config } from '../../config';
 import { googleDriveOAuthService, GoogleDriveOAuthService } from './drive.oauth.service';
 import { createDistributedRateLimiter } from './drive.limits';
@@ -27,7 +27,7 @@ export function createDriveOAuthRouter(
   });
 
   // POST /api/auth/google-drive/connect
-  router.post('/connect', authenticate, connectRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+  router.post('/connect', authenticate, requireEligibleConsent, connectRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.user?.userId;
     if (!userId) {
       return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
@@ -86,7 +86,7 @@ export function createDriveOAuthRouter(
   });
 
   // GET /api/auth/google-drive/picker-token
-  router.get('/picker-token', authenticate, connectRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+  router.get('/picker-token', authenticate, requireEligibleConsent, connectRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Pragma', 'no-cache');
     const userId = req.user?.userId;

@@ -3,6 +3,7 @@ import { db } from '../../database';
 import { stateManager } from '../state.manager';
 import { AuthenticatedSocket } from '../types';
 import { checkControlPermission } from './playback.handler';
+import { assertSocketConsentEligible } from './presence.manager';
 
 export function registerEmergencyHandlers(io: Server, socket: AuthenticatedSocket) {
   // 1. EMERGENCY_PAUSE (Accessible to ANY authenticated participant of the room)
@@ -13,11 +14,15 @@ export function registerEmergencyHandlers(io: Server, socket: AuthenticatedSocke
       callback?: (res: { success: boolean; error?: string }) => void
     ) => {
       try {
-        // 1. Enforce authentication
-        if (!socket.user || !socket.user.userId) {
-          const errorMsg = 'Authentication required to trigger emergency pause.';
-          socket.emit('ERROR', { code: 'UNAUTHENTICATED', message: errorMsg });
-          callback?.({ success: false, error: errorMsg });
+        // 1. Enforce authentication & consent eligibility
+        const eligibility = await assertSocketConsentEligible(socket);
+        if (!eligibility.eligible || !socket.user?.userId) {
+          const code = eligibility.eligible ? 'UNAUTHENTICATED' : eligibility.code;
+          const message = eligibility.eligible
+            ? 'Authentication required to trigger emergency pause.'
+            : eligibility.message;
+          socket.emit('ERROR', { code, message });
+          callback?.({ success: false, error: message });
           return;
         }
 

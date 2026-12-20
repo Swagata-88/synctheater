@@ -100,7 +100,7 @@ export class GoogleDriveApiMediaProvider implements DriveMediaProvider {
 
     const url = `${DRIVE_API_FILES_BASE}/${encodeURIComponent(
       fileId
-    )}?fields=id,name,mimeType,size,capabilities(canDownload)&supportsAllDrives=true`;
+    )}?fields=id,name,mimeType,size,md5Checksum,modifiedTime,headRevisionId,capabilities(canDownload)&supportsAllDrives=true`;
 
     const res = await this.fetchWithSingle401Retry(hostUserId, 'metadata', fileId, (accessToken) =>
       this.fetchFn(url, {
@@ -125,6 +125,9 @@ export class GoogleDriveApiMediaProvider implements DriveMediaProvider {
       name?: string;
       mimeType?: string;
       size?: string | number;
+      md5Checksum?: string;
+      modifiedTime?: string;
+      headRevisionId?: string;
       capabilities?: { canDownload?: boolean };
     };
 
@@ -135,6 +138,9 @@ export class GoogleDriveApiMediaProvider implements DriveMediaProvider {
       mimeType: data.mimeType || 'application/octet-stream',
       sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
       canDownload: Boolean(data.capabilities?.canDownload),
+      md5Checksum: typeof data.md5Checksum === 'string' && data.md5Checksum ? data.md5Checksum : undefined,
+      modifiedTime: typeof data.modifiedTime === 'string' && data.modifiedTime ? data.modifiedTime : undefined,
+      headRevisionId: typeof data.headRevisionId === 'string' && data.headRevisionId ? data.headRevisionId : undefined,
     };
   }
 
