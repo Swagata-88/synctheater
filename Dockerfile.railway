@@ -1,0 +1,119 @@
+# SYNCTHEATER Combined Railway Production Image (Backend API + FFmpeg 7.1.1 Media Worker)
+# Pinned base image: Node 20.18.1 LTS on Debian Bookworm Slim (amd64 + arm64)
+
+FROM node:20.18.1-bookworm-slim AS ffmpeg-builder
+
+ARG FFMPEG_VERSION=7.1.1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    xz-utils \
+    build-essential \
+    nasm \
+    yasm \
+    pkg-config \
+    libopus-dev \
+    libvorbis-dev \
+    libvpx-dev \
+    libdav1d-dev \
+    zlib1g-dev \
+    libssl-dev \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/ffmpeg-src
+RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz \
+  && tar -xf ffmpeg.tar.xz --strip-components=1 \
+  && ./configure \
+    --prefix=/opt/ffmpeg \
+    --disable-gpl \
+    --disable-nonfree \
+    --disable-doc \
+    --disable-debug \
+    --enable-pic \
+    --enable-openssl \
+    --enable-libopus \
+    --enable-libvorbis \
+    --enable-libvpx \
+    --enable-libdav1d \
+  && make -j"$(nproc)" \
+  && make install \
+  && rm -rf /tmp/ffmpeg-src
+
+# Stage 2: Compile TypeScript backend + worker + combined supervisor
+FROM node:20.18.1-bookworm-slim AS node-builder
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY backend/package.json ./backend/package.json
+COPY frontend/package.json ./frontend/package.json
+
+RUN npm ci --workspace=backend --include-workspace-root
+
+COPY backend/tsconfig.json ./backend/tsconfig.json
+COPY backend/src ./backend/src
+
+RUN npm --prefix backend run build
+
+# Stage 3: Production-only dependencies (excludes devDependencies)
+FROM node:20.18.1-bookworm-slim AS prod-deps
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY backend/package.json ./backend/package.json
+COPY frontend/package.json ./frontend/package.json
+
+RUN npm ci --omit=dev --workspace=backend --include-workspace-root \
+  && npm cache clean --force
+
+# Stage 4: Minimal non-root runtime image
+FROM node:20.18.1-bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libopus0 \
+    libvorbis0a \
+    libvorbisenc2 \
+    libvpx7 \
+    libdav1d6 \
+    zlib1g \
+    libssl3 \
+    tini \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ffmpeg-builder /opt/ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=ffmpeg-builder /opt/ffmpeg/bin/ffprobe /usr/local/bin/ffprobe
+
+RUN ffmpeg -version && ffprobe -version \
+  && ! ffmpeg -buildconf | grep -qE -- '--enable-gpl|--enable-nonfree'
+
+WORKDIR /app
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=node-builder /app/backend/package.json ./backend/package.json
+COPY --from=node-builder /app/backend/dist ./backend/dist
+
+RUN groupadd --gid 1001 mediaworker \
+  && useradd --uid 1001 --gid mediaworker --shell /bin/false --create-home mediaworker \
+  && mkdir -p /data/renditions \
+  && chown -R root:root /app \
+  && chmod -R a+rX,go-w /app \
+  && chown -R mediaworker:mediaworker /data/renditions /home/mediaworker \
+  && chmod 0750 /data/renditions
+
+USER mediaworker
+
+ENV NODE_ENV=production
+ENV PORT=8000
+ENV FFMPEG_PATH=/usr/local/bin/ffmpeg
+ENV FFPROBE_PATH=/usr/local/bin/ffprobe
+ENV MEDIA_RENDITION_STORAGE_DIR=/data/renditions
+ENV MEDIA_WORKER_HEALTH_HOST=127.0.0.1
+ENV MEDIA_WORKER_HEALTH_PORT=8081
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "Promise.all([fetch('http://127.0.0.1:' + (process.env.PORT || 8000) + '/api/health'), fetch('http://127.0.0.1:' + (process.env.MEDIA_WORKER_HEALTH_PORT || 8081) + '/ready')]).then(([a, b]) => process.exit(a.ok && b.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "backend/dist/worker/combined.js"]

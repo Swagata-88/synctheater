@@ -54,6 +54,8 @@ These variables are consumed by the Next.js 14 App Router.
 | `NEXT_PUBLIC_API_URL` | **Yes** | `http://localhost:8000` | `https://api.synctheater.com` | Public base URL of the backend REST API endpoints. |
 | `NEXT_PUBLIC_SOCKET_URL` | **Yes** | `http://localhost:8000` | `https://api.synctheater.com` | Public WebSocket endpoint for real-time video sync, chat, and room presence. |
 | `NEXT_PUBLIC_LIVEKIT_URL` | **Yes** | `https://synctheater.livekit.cloud` | `wss://your-tenant.livekit.cloud` | WebSocket signaling endpoint for LiveKit WebRTC client connections. |
+| `NEXT_PUBLIC_GOOGLE_API_KEY` | Conditional | `<google-picker-api-key>` | `<google-picker-api-key>` | Browser API key used by Google Picker (`Browse Google Drive`). Must be set in Vercel **before** `next build`. Restrict in Google Cloud Console by HTTP referrer (`https://synctheater-frontend.vercel.app/*`, `http://localhost:3000/*`) and API (`Google Picker API`). |
+| `NEXT_PUBLIC_GOOGLE_APP_ID` | Conditional | `<numeric-gcp-project-number>` | `<numeric-gcp-project-number>` | Numeric Google Cloud Project Number passed to Google Picker `setAppId()`. Required for `drive.file` Picker authorization. |
 
 ---
 

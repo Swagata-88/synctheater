@@ -1,0 +1,59 @@
+services:
+  postgres-staging:
+    image: postgres:16-alpine
+    container_name: synctheater-postgres-media-staging
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-synctheater_media_staging}
+      POSTGRES_USER: ${POSTGRES_USER:-synctheater_staging_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-staging_local_only_pw}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pg_media_staging_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-synctheater_staging_user} -d ${POSTGRES_DB:-synctheater_media_staging}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - media-staging-net
+
+  media-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.media-worker
+    container_name: synctheater-media-worker-staging
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres-staging:
+        condition: service_healthy
+    env_file:
+      - path: ./backend/.env.media-worker.local
+        required: false
+    environment:
+      NODE_ENV: ${NODE_ENV:-staging}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-synctheater_staging_user}:${POSTGRES_PASSWORD:-staging_local_only_pw}@postgres-staging:5432/${POSTGRES_DB:-synctheater_media_staging}
+      MEDIA_WORKER_ID: ${MEDIA_WORKER_ID:-staging-media-worker-1}
+      MEDIA_WORKER_HEALTH_PORT: ${MEDIA_WORKER_HEALTH_PORT:-8081}
+      MEDIA_WORKER_POLL_MS: ${MEDIA_WORKER_POLL_MS:-2000}
+      MEDIA_WORKER_HEARTBEAT_MS: ${MEDIA_WORKER_HEARTBEAT_MS:-10000}
+      MEDIA_WORKER_LEASE_MS: ${MEDIA_WORKER_LEASE_MS:-30000}
+      MEDIA_RENDITION_STORAGE_DIR: /data/renditions
+      FFMPEG_PATH: /usr/local/bin/ffmpeg
+      FFPROBE_PATH: /usr/local/bin/ffprobe
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ./staging-media/fixtures:/data/fixtures:ro
+      - ./staging-media/renditions:/data/renditions
+    networks:
+      - media-staging-net
+
+volumes:
+  pg_media_staging_data:
+
+networks:
+  media-staging-net:
+    driver: bridge

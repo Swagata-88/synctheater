@@ -29,6 +29,7 @@ out/
 *.sqlite
 *.sqlite-journal
 postgres_data/
+staging-media/
 backend/data/*.json
 backend/data/*.json.backup*
 !backend/data/.gitkeep

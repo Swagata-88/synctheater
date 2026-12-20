@@ -1,0 +1,59 @@
+# SYNCTHEATER Backend — Multi-Stage Production Dockerfile (amd64 + arm64)
+# Pinned base image: Node 20.18.1 LTS on Debian Bookworm Slim
+
+FROM node:20.18.1-bookworm-slim AS builder
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY backend/package.json ./backend/package.json
+COPY frontend/package.json ./frontend/package.json
+
+RUN npm ci --workspace=backend --include-workspace-root
+
+COPY backend/tsconfig.json ./backend/tsconfig.json
+COPY backend/src ./backend/src
+
+RUN npm --prefix backend run build
+
+# Stage 2: Production-only node_modules (excludes devDependencies)
+FROM node:20.18.1-bookworm-slim AS prod-deps
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY backend/package.json ./backend/package.json
+COPY frontend/package.json ./frontend/package.json
+
+RUN npm ci --omit=dev --workspace=backend --include-workspace-root \
+  && npm cache clean --force
+
+# Stage 3: Minimal non-root runtime image
+FROM node:20.18.1-bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    tini \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=builder /app/backend/package.json ./backend/package.json
+COPY --from=builder /app/backend/dist ./backend/dist
+
+RUN groupadd --gid 1001 synctheater \
+  && useradd --uid 1001 --gid synctheater --shell /bin/false --create-home synctheater \
+  && mkdir -p /data/renditions \
+  && chown -R synctheater:synctheater /app /data/renditions
+
+USER synctheater
+
+ENV NODE_ENV=production
+ENV PORT=8000
+ENV MEDIA_RENDITION_STORAGE_DIR=/data/renditions
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "backend/dist/index.js"]

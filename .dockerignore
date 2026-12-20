@@ -1,0 +1,35 @@
+# Git & VCS
+.git
+.gitignore
+
+# Secrets & Environment Files (Never copy into Docker images)
+.env
+.env.*
+!.env.example
+!.env.media-staging.example
+backend/.env*
+frontend/.env*
+
+# Dependencies & Build Outputs
+node_modules
+**/node_modules
+dist
+**/dist
+.next
+frontend/.next
+coverage
+
+# Local Data, Tests, Dumps & Staging Media
+backend/data/*.json*
+backend/tests
+frontend/src
+frontend/tests
+frontend/public
+docs
+PHASE_*.md
+data/*.json*
+staging-media
+*.sqlite
+*.dump
+*.sql
+*.log
