@@ -2,10 +2,17 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { AlertCircle, Minimize2, RefreshCw } from 'lucide-react';
+import { AlertCircle, Minimize2, RefreshCw, Volume2, VolumeX } from 'lucide-react';
 
 import { PlaybackMode, BroadcastStatus } from '../../types';
-import { buildDriveStreamUrl, fetchDrivePlaybackToken, getStoredToken } from '../../lib/api';
+import {
+  buildDriveStreamUrl,
+  buildMediaHlsUrl,
+  fetchDrivePlaybackToken,
+  fetchMediaJobInfo,
+  getStoredToken,
+  requestMediaRendition,
+} from '../../lib/api';
 import { classifyYouTubeBroadcast } from '../../lib/broadcastClassifier';
 import {
   enterElementFullscreen,
@@ -26,6 +33,18 @@ const SYNC_SEEK_TIMEOUT_MS = 5000;
 // 3.5s post-seek cooldown covers the ~4-5s seek->buffer->discontinuity oscillation cycle
 // observed in browser diagnostics while remaining bounded so legitimate drift recovers promptly.
 const SYNC_POST_SEEK_COOLDOWN_MS = 3500;
+const RENDITION_POLL_INTERVAL_MS = 3000;
+const RENDITION_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+const RENDITION_MAX_CONSECUTIVE_ERRORS = 5;
+
+export type RenditionProcessingState =
+  | 'idle'
+  | 'requesting'
+  | 'processing'
+  | 'ready'
+  | 'error'
+  | 'cancelled'
+  | 'timeout';
 
 interface VideoPlayerProps {
   roomSlug?: string;
@@ -138,6 +157,26 @@ export function VideoPlayer({
   const [driveStreamUrl, setDriveStreamUrl] = useState<string | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [isDriveBuffering, setIsDriveBuffering] = useState(false);
+  const [audioVolume, setAudioVolume] = useState(1);
+  const [isAudioMuted, setIsAudioMuted] = useState(false);
+  const [needsAudioUnlock, setNeedsAudioUnlock] = useState(false);
+  const [audioCodecWarning, setAudioCodecWarning] = useState<string | null>(null);
+  const [driveHlsUrl, setDriveHlsUrl] = useState<string | null>(null);
+  const [hlsAudioTracks, setHlsAudioTracks] = useState<Array<{ id: number; name: string; lang?: string }>>([]);
+  const [selectedAudioTrackId, setSelectedAudioTrackId] = useState<number>(0);
+  const [renditionState, setRenditionState] = useState<RenditionProcessingState>('idle');
+  const [renditionMessage, setRenditionMessage] = useState<string | null>(null);
+
+  const renditionStateRef = useRef<RenditionProcessingState>('idle');
+  renditionStateRef.current = renditionState;
+  const renditionMediaIdRef = useRef<string | null>(null);
+  const renditionPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const renditionAbortRef = useRef<AbortController | null>(null);
+  const renditionGenRef = useRef(0);
+
+  const audioVolumeRef = useRef(1);
+  const isAudioMutedRef = useRef(false);
+  const needsAudioUnlockRef = useRef(false);
 
   const driveRenewalPromiseRef = useRef<Promise<boolean> | null>(null);
   const driveRenewalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -221,6 +260,165 @@ export function VideoPlayer({
       }
     };
   }, [fullscreenControllerRef, handleToggleFullscreen]);
+
+  const cleanupRenditionLifecycle = useCallback(() => {
+    renditionGenRef.current += 1;
+    if (renditionPollTimerRef.current) {
+      clearTimeout(renditionPollTimerRef.current);
+      renditionPollTimerRef.current = null;
+    }
+    if (renditionAbortRef.current) {
+      renditionAbortRef.current.abort();
+      renditionAbortRef.current = null;
+    }
+    renditionMediaIdRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    cleanupRenditionLifecycle();
+    setRenditionState('idle');
+    setRenditionMessage(null);
+    setDriveHlsUrl(null);
+    return () => {
+      cleanupRenditionLifecycle();
+    };
+  }, [provider, roomSlug, videoId, videoUrl, cleanupRenditionLifecycle]);
+
+  const scheduleRenditionPoll = useCallback(
+    (mediaId: string, gen: number, startedAtMs: number, consecutiveErrors: number) => {
+      if (gen !== renditionGenRef.current) return;
+      renditionPollTimerRef.current = setTimeout(async () => {
+        if (gen !== renditionGenRef.current) return;
+
+        if (Date.now() - startedAtMs >= RENDITION_POLL_TIMEOUT_MS) {
+          setRenditionState('timeout');
+          setRenditionMessage(
+            'Compatible audio processing is taking too long. Please retry or use Drive Preview.',
+          );
+          return;
+        }
+
+        const abortCtrl = new AbortController();
+        renditionAbortRef.current = abortCtrl;
+
+        try {
+          const info = await fetchMediaJobInfo(mediaId, abortCtrl.signal);
+          if (gen !== renditionGenRef.current || abortCtrl.signal.aborted) return;
+
+          if (info.ready && info.masterPlaylistUrl) {
+            setRenditionState('ready');
+            setRenditionMessage('Loading compatible playback...');
+            setAudioCodecWarning(null);
+            setDriveHlsUrl(buildMediaHlsUrl(info.masterPlaylistUrl));
+            return;
+          }
+
+          if (info.status === 'FAILED') {
+            setRenditionState('error');
+            setRenditionMessage(
+              'Compatible audio processing failed. Please retry or use Drive Preview.',
+            );
+            return;
+          }
+
+          if (info.status === 'CANCELLED') {
+            setRenditionState('cancelled');
+            setRenditionMessage(
+              'Compatible audio processing was cancelled. You can retry or use Drive Preview.',
+            );
+            return;
+          }
+
+          if (info.status === 'COMPLETED' && !info.ready) {
+            setRenditionState('error');
+            setRenditionMessage(
+              'Compatible HLS rendition is unavailable for this video. You can retry or use Drive Preview.',
+            );
+            return;
+          }
+
+          scheduleRenditionPoll(mediaId, gen, startedAtMs, 0);
+        } catch (err: any) {
+          if (gen !== renditionGenRef.current || abortCtrl.signal.aborted) return;
+          if (err?.name === 'AbortError') return;
+
+          const msg = String(err?.message ?? '');
+          if (
+            /401|403|unauthenticated|forbidden|membership|consent|required/i.test(msg)
+          ) {
+            setRenditionState('error');
+            setRenditionMessage(
+              'Authorization is required to check compatible audio status.',
+            );
+            return;
+          }
+
+          const nextErrors = consecutiveErrors + 1;
+          if (nextErrors >= RENDITION_MAX_CONSECUTIVE_ERRORS) {
+            setRenditionState('error');
+            setRenditionMessage(
+              'Lost connection while checking compatible audio status. Please retry or use Drive Preview.',
+            );
+            return;
+          }
+
+          scheduleRenditionPoll(mediaId, gen, startedAtMs, nextErrors);
+        }
+      }, RENDITION_POLL_INTERVAL_MS);
+    },
+    [],
+  );
+
+  const handleRequestCompatibleHls = useCallback(async () => {
+    if (!roomSlug) return;
+    if (
+      renditionStateRef.current === 'requesting' ||
+      renditionStateRef.current === 'processing'
+    ) {
+      return;
+    }
+
+    cleanupRenditionLifecycle();
+    const myGen = renditionGenRef.current;
+    const abortCtrl = new AbortController();
+    renditionAbortRef.current = abortCtrl;
+
+    setRenditionState('requesting');
+    setRenditionMessage('Requesting compatible audio...');
+
+    try {
+      const resp = await requestMediaRendition(roomSlug, abortCtrl.signal);
+      if (myGen !== renditionGenRef.current || abortCtrl.signal.aborted) return;
+
+      if (resp.ready && resp.masterPlaylistUrl) {
+        setRenditionState('ready');
+        setRenditionMessage('Loading compatible playback...');
+        setAudioCodecWarning(null);
+        setDriveHlsUrl(buildMediaHlsUrl(resp.masterPlaylistUrl));
+        return;
+      }
+
+      if (resp.mediaId) {
+        renditionMediaIdRef.current = resp.mediaId;
+        setRenditionState('processing');
+        setRenditionMessage('Preparing compatible audio...');
+        scheduleRenditionPoll(resp.mediaId, myGen, Date.now(), 0);
+        return;
+      }
+
+      setRenditionState('error');
+      setRenditionMessage(
+        'Unexpected response while requesting compatible audio. Please retry or use Drive Preview.',
+      );
+    } catch (err: any) {
+      if (myGen !== renditionGenRef.current || abortCtrl.signal.aborted) return;
+      if (err?.name === 'AbortError') return;
+      setRenditionState('error');
+      setRenditionMessage(
+        'Failed to request compatible HLS audio rendition. Please retry or use Drive Preview.',
+      );
+    }
+  }, [roomSlug, cleanupRenditionLifecycle, scheduleRenditionPoll]);
 
   // Listen to native fullscreenchange / fullscreenerror and iOS webkit video events
   useEffect(() => {
@@ -319,7 +517,90 @@ export function VideoPlayer({
     setShowManualReconnect(false);
     setIsReconnecting(false);
     setReconnectError(null);
+    needsAudioUnlockRef.current = false;
+    setNeedsAudioUnlock(false);
+    setAudioCodecWarning(null);
   }, [provider, videoId]);
+
+  const applyHtml5AudioPreferences = useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    video.volume = audioVolumeRef.current;
+    video.muted = needsAudioUnlockRef.current ? true : isAudioMutedRef.current;
+  }, []);
+
+  const attemptHtml5Play = useCallback(async (video: HTMLVideoElement | null) => {
+    if (!video) return;
+    applyHtml5AudioPreferences(video);
+    try {
+      await video.play();
+    } catch (err: any) {
+      if (err?.name === 'NotAllowedError' && !video.muted) {
+        needsAudioUnlockRef.current = true;
+        setNeedsAudioUnlock(true);
+        video.muted = true;
+        onAutoplayBlockedRef.current?.();
+        try {
+          await video.play();
+        } catch {}
+      }
+    }
+  }, [applyHtml5AudioPreferences]);
+
+  const handleUnlockAudio = useCallback(() => {
+    needsAudioUnlockRef.current = false;
+    setNeedsAudioUnlock(false);
+    isAudioMutedRef.current = false;
+    setIsAudioMuted(false);
+    if (audioVolumeRef.current <= 0) {
+      audioVolumeRef.current = 1;
+      setAudioVolume(1);
+    }
+    const video = videoElementRef.current;
+    if (video) {
+      video.muted = false;
+      video.volume = audioVolumeRef.current;
+      if (video.paused && statusRef.current === 'PLAYING' && !isEmergencyPausedRef.current) {
+        void video.play().catch(() => {});
+      }
+    }
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    if (needsAudioUnlockRef.current) {
+      handleUnlockAudio();
+      return;
+    }
+    const nextMuted = !isAudioMutedRef.current;
+    isAudioMutedRef.current = nextMuted;
+    setIsAudioMuted(nextMuted);
+    if (!nextMuted && audioVolumeRef.current <= 0) {
+      audioVolumeRef.current = 1;
+      setAudioVolume(1);
+    }
+    const video = videoElementRef.current;
+    if (video) {
+      video.muted = nextMuted;
+      video.volume = audioVolumeRef.current;
+    }
+  }, [handleUnlockAudio]);
+
+  const handleVolumeChange = useCallback((nextVolume: number) => {
+    const clamped = Math.min(1, Math.max(0, nextVolume));
+    audioVolumeRef.current = clamped;
+    setAudioVolume(clamped);
+    const shouldMute = clamped === 0;
+    isAudioMutedRef.current = shouldMute;
+    setIsAudioMuted(shouldMute);
+    if (clamped > 0 && needsAudioUnlockRef.current) {
+      needsAudioUnlockRef.current = false;
+      setNeedsAudioUnlock(false);
+    }
+    const video = videoElementRef.current;
+    if (video) {
+      video.volume = clamped;
+      video.muted = shouldMute;
+    }
+  }, []);
 
   // Calculate authoritative effective position
   const getAuthoritativePosition = () => {
@@ -689,18 +970,60 @@ export function VideoPlayer({
 
     let isSubscribed = true;
     setIsReady(false);
+    setAudioCodecWarning(null);
+    setHlsAudioTracks([]);
+    applyHtml5AudioPreferences(video);
 
-    if (provider === 'HLS' && videoUrl.includes('.m3u8')) {
+    const hlsSourceUrl =
+      provider === 'HLS' && videoUrl.includes('.m3u8')
+        ? videoUrl
+        : isDriveNative && driveHlsUrl
+          ? driveHlsUrl
+          : null;
+
+    if (hlsSourceUrl) {
       if (Hls.isSupported()) {
         if (hlsRef.current) {
           hlsRef.current.destroy();
         }
-        const hls = new Hls({ enableWorker: true });
-        hls.loadSource(videoUrl);
+        const token = getStoredToken();
+        const hls = new Hls({
+          enableWorker: true,
+          xhrSetup: (xhr, url) => {
+            if (token && url.includes('/api/media/hls/')) {
+              xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+            }
+          },
+        });
+        hls.loadSource(hlsSourceUrl);
         hls.attachMedia(video);
+        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
+          if (!isSubscribed) return;
+          const tracks = (data?.audioTracks ?? []).map((t: any, idx: number) => ({
+            id: typeof t.id === 'number' ? t.id : idx,
+            name: t.name || (t.lang ? String(t.lang).toUpperCase() : `Track ${idx + 1}`),
+            lang: t.lang ? String(t.lang) : undefined,
+          }));
+          setHlsAudioTracks(tracks);
+          if (typeof hls.audioTrack === 'number' && hls.audioTrack >= 0) {
+            setSelectedAudioTrackId(hls.audioTrack);
+          }
+        });
+        hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_evt, data) => {
+          if (!isSubscribed) return;
+          if (typeof data?.id === 'number') {
+            setSelectedAudioTrackId(data.id);
+          }
+        });
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (!isSubscribed) return;
+          applyHtml5AudioPreferences(video);
           setIsReady(true);
+          if (isDriveNative && driveHlsUrl) {
+            setRenditionState('idle');
+            setRenditionMessage(null);
+            setAudioCodecWarning(null);
+          }
           onPlayerReady?.();
           const target = getAuthoritativePosition();
           lastAuthoritativeSeekRef.current = {
@@ -708,17 +1031,29 @@ export function VideoPlayer({
             currentPosition: currentPositionRef.current,
           };
           video.currentTime = target;
-          if (status === 'PLAYING') video.play().catch(() => {});
+          if (status === 'PLAYING') void attemptHtml5Play(video);
+        });
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (!isSubscribed || !data?.fatal) return;
+          if (isDriveNative && driveHlsUrl) {
+            setRenditionState('error');
+            setRenditionMessage(
+              'Compatible HLS playback encountered a media error. Please retry or use Drive Preview.',
+            );
+            setDriveHlsUrl(null);
+          }
         });
         hlsRef.current = hls;
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = videoUrl;
+        video.src = hlsSourceUrl;
+        applyHtml5AudioPreferences(video);
         setIsReady(true);
       }
     } else if (provider === 'DIRECT') {
       video.src = videoUrl;
       video.onloadedmetadata = () => {
         if (!isSubscribed) return;
+        applyHtml5AudioPreferences(video);
         setIsReady(true);
         onPlayerReady?.();
         const target = getAuthoritativePosition();
@@ -727,7 +1062,7 @@ export function VideoPlayer({
           currentPosition: currentPositionRef.current,
         };
         video.currentTime = target;
-        if (status === 'PLAYING') video.play().catch(() => {});
+        if (status === 'PLAYING') void attemptHtml5Play(video);
       };
     } else if (isDriveNative && driveStreamUrl) {
       const myDriveGen = driveGenerationRef.current;
@@ -754,6 +1089,7 @@ export function VideoPlayer({
       video.onloadedmetadata = () => {
         clearMetadataTimeout();
         if (!isSubscribed || myDriveGen !== driveGenerationRef.current) return;
+        applyHtml5AudioPreferences(video);
         const pendingResume = drivePendingResumeRef.current;
         drivePendingResumeRef.current = null;
         setIsReady(true);
@@ -773,7 +1109,7 @@ export function VideoPlayer({
         const shouldPlay = pendingResume
           ? pendingResume.shouldPlay
           : statusRef.current === 'PLAYING' && !isEmergencyPausedRef.current;
-        if (shouldPlay) video.play().catch(() => {});
+        if (shouldPlay) void attemptHtml5Play(video);
       };
       video.onwaiting = () => {
         if (isSubscribed && myDriveGen === driveGenerationRef.current) {
@@ -863,7 +1199,7 @@ export function VideoPlayer({
         hlsRef.current = null;
       }
     };
-  }, [provider, videoUrl, driveMode, driveStreamUrl]);
+  }, [provider, videoUrl, driveMode, driveStreamUrl, driveHlsUrl]);
 
   // Production HTML5 / Google Drive seek-completion and buffering state tracking
   useEffect(() => {
@@ -888,6 +1224,13 @@ export function VideoPlayer({
       isHtml5BufferingRef.current = false;
       completeSyncSeek(provider);
     };
+    const onVolumeChange = () => {
+      if (needsAudioUnlockRef.current) return;
+      audioVolumeRef.current = video.volume;
+      isAudioMutedRef.current = video.muted;
+      setAudioVolume(video.volume);
+      setIsAudioMuted(video.muted);
+    };
 
     video.addEventListener('waiting', onWaitingOrStalled);
     video.addEventListener('stalled', onWaitingOrStalled);
@@ -895,6 +1238,7 @@ export function VideoPlayer({
     video.addEventListener('canplay', onPlayingOrCanPlay);
     video.addEventListener('seeked', onSeekedOrError);
     video.addEventListener('error', onSeekedOrError);
+    video.addEventListener('volumechange', onVolumeChange);
 
     return () => {
       isHtml5BufferingRef.current = false;
@@ -905,6 +1249,7 @@ export function VideoPlayer({
       video.removeEventListener('canplay', onPlayingOrCanPlay);
       video.removeEventListener('seeked', onSeekedOrError);
       video.removeEventListener('error', onSeekedOrError);
+      video.removeEventListener('volumechange', onVolumeChange);
     };
   }, [provider, videoUrl, driveMode, driveStreamUrl, completeSyncSeek]);
 
@@ -1093,9 +1438,34 @@ export function VideoPlayer({
         onTimeUpdate?.(localTime, video.duration || 0);
 
         if (status === 'PLAYING' && video.paused) {
-          video.play().catch(() => {});
+          void attemptHtml5Play(video);
         } else if (status === 'PAUSED' && !video.paused) {
           video.pause();
+        }
+
+        // Detect silent playback caused by missing or browser-unsupported audio codecs (e.g. AC-3/DTS)
+        if (
+          !video.paused &&
+          localTime >= 1.5 &&
+          !isAudioMutedRef.current &&
+          audioVolumeRef.current > 0 &&
+          !needsAudioUnlockRef.current
+        ) {
+          const mediaAny = video as any;
+          const noDecodedAudioBytes =
+            typeof mediaAny.webkitAudioDecodedByteCount === 'number' &&
+            mediaAny.webkitAudioDecodedByteCount === 0;
+          const explicitlyNoMozAudio = mediaAny.mozHasAudio === false;
+          const explicitlyNoAudioTracks =
+            typeof mediaAny.audioTracks?.length === 'number' && mediaAny.audioTracks.length === 0;
+
+          if (noDecodedAudioBytes || explicitlyNoMozAudio || explicitlyNoAudioTracks) {
+            setAudioCodecWarning(
+              'No decodable audio track detected in your browser (this video may use an unsupported audio codec such as AC-3/DTS or contain no audio).'
+            );
+          } else {
+            setAudioCodecWarning((prev) => (prev ? null : prev));
+          }
         }
 
         // Hard seek only while PLAYING, not seeking/buffering/under-buffered, and cooldown elapsed;
@@ -1142,6 +1512,7 @@ export function VideoPlayer({
     beginSyncSeek,
     completeSyncSeek,
     canInitiateSyncSeek,
+    attemptHtml5Play,
   ]);
 
   // Immediate Pause/Play Trigger on Emergency Pause or State Transition
@@ -1298,6 +1669,161 @@ export function VideoPlayer({
               Buffering Google Drive stream...
             </div>
           )}
+
+          {needsAudioUnlock && (
+            <button
+              type="button"
+              onClick={handleUnlockAudio}
+              data-testid="unmute-autoplay-btn"
+              className="absolute top-3 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#171717]/95 hover:bg-[#242424] border border-[#D6B56D] text-[#F0D89F] text-xs font-bold shadow-xl backdrop-blur-md transition-colors cursor-pointer"
+            >
+              <VolumeX className="w-4 h-4 text-[#D6B56D]" />
+              <span>Browser muted autoplay — Click to Enable Audio</span>
+            </button>
+          )}
+
+          {renditionState !== 'idle' && renditionMessage && (
+            <div
+              role="status"
+              data-testid="rendition-status-banner"
+              className="absolute top-12 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 bg-[#171717]/95 backdrop-blur-md border border-[#D6B56D]/60 text-[#F0D89F] text-xs px-3.5 py-2 rounded-xl shadow-xl"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-[#D6B56D] shrink-0" />
+                <span>{renditionMessage}</span>
+              </div>
+              {provider === 'GOOGLE_DRIVE' && (
+                <div className="flex items-center gap-2 shrink-0">
+                  {roomSlug &&
+                    (renditionState === 'error' ||
+                      renditionState === 'timeout' ||
+                      renditionState === 'cancelled') && (
+                      <button
+                        type="button"
+                        data-testid="retry-drive-hls-rendition-btn"
+                        onClick={() => void handleRequestCompatibleHls()}
+                        className="px-2.5 py-1 rounded-lg bg-[#D6B56D]/20 hover:bg-[#D6B56D]/30 border border-[#D6B56D]/60 text-[#F0D89F] font-semibold cursor-pointer"
+                      >
+                        Retry Compatible HLS
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    data-testid="switch-drive-preview-audio-btn"
+                    onClick={() => {
+                      cleanupRenditionLifecycle();
+                      setIsReady(false);
+                      setRenditionState('idle');
+                      setRenditionMessage(null);
+                      setAudioCodecWarning(null);
+                      setDriveHlsUrl(null);
+                      setDriveStreamUrl(null);
+                      setDriveMode('fallback');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[#202020] hover:bg-[#2b2b2b] border border-[#D6B56D]/50 text-[#F0D89F] font-semibold cursor-pointer"
+                  >
+                    Use Drive Preview (Transcoded Audio)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {renditionState === 'idle' && audioCodecWarning && (
+            <div
+              role="status"
+              data-testid="audio-codec-warning"
+              className="absolute top-12 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 bg-[#171717]/95 backdrop-blur-md border border-amber-500/50 text-amber-100 text-xs px-3.5 py-2 rounded-xl shadow-xl"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{audioCodecWarning}</span>
+              </div>
+              {provider === 'GOOGLE_DRIVE' && (
+                <div className="flex items-center gap-2 shrink-0">
+                  {roomSlug && (
+                    <button
+                      type="button"
+                      data-testid="switch-drive-hls-rendition-btn"
+                      onClick={() => void handleRequestCompatibleHls()}
+                      className="px-2.5 py-1 rounded-lg bg-[#D6B56D]/20 hover:bg-[#D6B56D]/30 border border-[#D6B56D]/60 text-[#F0D89F] font-semibold cursor-pointer"
+                    >
+                      Use Compatible HLS Audio
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="switch-drive-preview-audio-btn"
+                    onClick={() => {
+                      cleanupRenditionLifecycle();
+                      setIsReady(false);
+                      setRenditionState('idle');
+                      setRenditionMessage(null);
+                      setAudioCodecWarning(null);
+                      setDriveHlsUrl(null);
+                      setDriveStreamUrl(null);
+                      setDriveMode('fallback');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[#202020] hover:bg-[#2b2b2b] border border-[#D6B56D]/50 text-[#F0D89F] font-semibold cursor-pointer"
+                  >
+                    Use Drive Preview (Transcoded Audio)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            data-testid="html5-audio-controls"
+            className="absolute bottom-3 right-3 z-20 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#111111]/85 border border-[#353535] backdrop-blur-md"
+          >
+            {hlsAudioTracks.length > 1 && (
+              <select
+                data-testid="hls-audio-track-select"
+                aria-label="Audio track language"
+                value={selectedAudioTrackId}
+                onChange={(e) => {
+                  const nextTrackId = Number(e.target.value);
+                  setSelectedAudioTrackId(nextTrackId);
+                  if (hlsRef.current) {
+                    hlsRef.current.audioTrack = nextTrackId;
+                  }
+                }}
+                className="bg-[#1b1b1b] text-[#F0D89F] text-xs rounded-md px-1.5 py-0.5 border border-[#353535] cursor-pointer"
+              >
+                {hlsAudioTracks.map((track) => (
+                  <option key={track.id} value={track.id}>
+                    {track.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              data-testid="video-mute-toggle"
+              aria-label={isAudioMuted || needsAudioUnlock || audioVolume === 0 ? 'Unmute video' : 'Mute video'}
+              title={isAudioMuted || needsAudioUnlock || audioVolume === 0 ? 'Unmute' : 'Mute'}
+              className="text-[#D6B56D] hover:text-[#F0D89F] transition-colors cursor-pointer"
+            >
+              {isAudioMuted || needsAudioUnlock || audioVolume === 0 ? (
+                <VolumeX className="w-4 h-4" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={isAudioMuted || needsAudioUnlock ? 0 : audioVolume}
+              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+              data-testid="video-volume-slider"
+              aria-label="Video volume"
+              className="w-20 h-1.5 bg-[#202020] rounded-lg appearance-none cursor-pointer accent-[#D6B56D]"
+            />
+          </div>
         </div>
       )}
 

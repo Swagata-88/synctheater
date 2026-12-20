@@ -21,6 +21,10 @@ import {
   SessionStatus,
   ClosureReason,
   TransferType,
+  AgeBand,
+  ConsentStatus,
+  GuardianConsentRecord,
+  GuardianConsentAuditLog,
 } from './types';
 import { InMemoryDbState } from '../repositories/types';
 import { FallbackStorage } from '../repositories/fallback.storage';
@@ -81,7 +85,11 @@ export class DatabaseService {
   public buildPoolConfig(): PoolConfig {
     return {
       connectionString: config.database.url,
+      max: config.database.maxPoolSize,
       connectionTimeoutMillis: config.database.connectionTimeoutMillis,
+      idleTimeoutMillis: config.database.idleTimeoutMillis,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: config.database.keepAliveInitialDelayMillis,
       statement_timeout: config.database.statementTimeoutMillis,
       idle_in_transaction_session_timeout: config.database.idleInTransactionSessionTimeoutMillis,
       query_timeout: config.database.queryTimeoutMillis,
@@ -158,6 +166,8 @@ export class DatabaseService {
     role?: Role;
     emailVerified?: boolean;
     verificationToken?: string | null;
+    ageBand?: AgeBand;
+    consentStatus?: ConsentStatus;
   }): Promise<User> {
     return this.users.createUser(data);
   }
@@ -188,6 +198,50 @@ export class DatabaseService {
   }
   public updateUser(userId: string, data: Partial<User>): Promise<User | null> {
     return this.users.updateUser(userId, data);
+  }
+  public updateUserConsentStatus(userId: string, consentStatus: ConsentStatus): Promise<void> {
+    return this.users.updateUserConsentStatus(userId, consentStatus);
+  }
+  public updateUserAgeClassification(
+    userId: string,
+    ageBand: AgeBand,
+    consentStatus: ConsentStatus
+  ): Promise<User | null> {
+    return this.users.updateUserAgeClassification(userId, ageBand, consentStatus);
+  }
+  public createGuardianConsent(data: {
+    userId: string;
+    guardianEmailHash: string;
+    consentTokenHash: string;
+    withdrawalTokenHash: string;
+    expiresAt: Date;
+  }): Promise<GuardianConsentRecord> {
+    return this.users.createGuardianConsent(data);
+  }
+  public findGuardianConsentByTokenHash(tokenHash: string): Promise<GuardianConsentRecord | null> {
+    return this.users.findGuardianConsentByTokenHash(tokenHash);
+  }
+  public findGuardianConsentByWithdrawalTokenHash(
+    tokenHash: string
+  ): Promise<GuardianConsentRecord | null> {
+    return this.users.findGuardianConsentByWithdrawalTokenHash(tokenHash);
+  }
+  public findLatestGuardianConsentByUserId(userId: string): Promise<GuardianConsentRecord | null> {
+    return this.users.findLatestGuardianConsentByUserId(userId);
+  }
+  public updateGuardianConsent(
+    id: string,
+    patch: Partial<GuardianConsentRecord>
+  ): Promise<GuardianConsentRecord | null> {
+    return this.users.updateGuardianConsent(id, patch);
+  }
+  public recordGuardianConsentAuditLog(data: {
+    userId: string;
+    consentId?: string | null;
+    eventType: string;
+    metadata?: Record<string, unknown> | null;
+  }): Promise<GuardianConsentAuditLog> {
+    return this.users.recordGuardianConsentAuditLog(data);
   }
   public getProfileByUserId(userId: string): Promise<UserProfile | null> {
     return this.users.getProfileByUserId(userId);

@@ -12,6 +12,7 @@ import { redactMediaTokenFromUrl } from './modules/video/drive.crypto';
 import { driveOAuthRouter } from './modules/video/drive.oauth.controller';
 import { livekitRouter } from './modules/livekit/livekit.controller';
 import { historyRouter } from './modules/history/history.controller';
+import { mediaRouter } from './modules/media/media.controller';
 import { registerSocketGateway } from './realtime/socket.gateway';
 import { authService } from './modules/auth/auth.service';
 import { roomsService } from './modules/rooms/rooms.service';
@@ -78,6 +79,7 @@ app.use('/api/auth/google-drive', driveOAuthRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/rooms', roomsRouter);
 app.use('/api/video', videoRouter);
+app.use('/api/media', mediaRouter);
 app.use('/api/livekit', livekitRouter);
 app.use('/api/history', historyRouter);
 

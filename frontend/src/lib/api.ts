@@ -350,3 +350,47 @@ export function buildDriveStreamUrl(roomSlug: string, fileId: string, mediaToken
   const base = getApiBaseUrl();
   return `${base}/api/video/drive/${encodeURIComponent(roomSlug)}/${encodeURIComponent(fileId)}?mt=${encodeURIComponent(mediaToken)}`;
 }
+
+export interface MediaRenditionResponse {
+  ready: boolean;
+  mediaId: string;
+  status?: string;
+  renditionId?: string | null;
+  tier?: string | null;
+  errorCode?: string | null;
+  audioTracks?: Array<{
+    language: string;
+    label: string;
+    isDefault: boolean;
+    codecAction: string;
+  }>;
+  masterPlaylistUrl?: string;
+}
+
+export async function requestMediaRendition(
+  roomSlug: string,
+  signal?: AbortSignal,
+): Promise<MediaRenditionResponse> {
+  return apiRequest<MediaRenditionResponse>('/api/media/rendition', {
+    method: 'POST',
+    body: JSON.stringify({ roomSlug }),
+    signal,
+  });
+}
+
+export async function fetchMediaJobInfo(
+  mediaId: string,
+  signal?: AbortSignal,
+): Promise<MediaRenditionResponse> {
+  return apiRequest<MediaRenditionResponse>(
+    `/api/media/${encodeURIComponent(mediaId)}/info`,
+    { signal },
+  );
+}
+
+export function buildMediaHlsUrl(masterPlaylistUrl: string): string {
+  if (masterPlaylistUrl.startsWith('http://') || masterPlaylistUrl.startsWith('https://')) {
+    return masterPlaylistUrl;
+  }
+  return `${getApiBaseUrl()}${masterPlaylistUrl}`;
+}

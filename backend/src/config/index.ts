@@ -27,7 +27,14 @@ export const config = {
   },
   database: {
     url: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/synctheater',
-    connectionTimeoutMillis: parsePositiveIntEnv(process.env.PG_CONNECTION_TIMEOUT_MS, 3000, 500),
+    connectionTimeoutMillis: parsePositiveIntEnv(process.env.PG_CONNECTION_TIMEOUT_MS, 10000, 500),
+    idleTimeoutMillis: parsePositiveIntEnv(process.env.PG_IDLE_TIMEOUT_MS, 30000, 1000),
+    maxPoolSize: parsePositiveIntEnv(process.env.PG_POOL_MAX, 10, 1),
+    keepAliveInitialDelayMillis: parsePositiveIntEnv(
+      process.env.PG_KEEPALIVE_INITIAL_DELAY_MS,
+      10000,
+      1000
+    ),
     statementTimeoutMillis: parsePositiveIntEnv(process.env.PG_STATEMENT_TIMEOUT_MS, 15000, 1000),
     idleInTransactionSessionTimeoutMillis: parsePositiveIntEnv(
       process.env.PG_IDLE_IN_TRANSACTION_TIMEOUT_MS,
