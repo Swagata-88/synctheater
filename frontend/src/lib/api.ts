@@ -75,7 +75,12 @@ export async function apiRequest<T = any>(
     const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {
-      throw new Error(data.error || data.message || `Request failed with status ${response.status}`);
+      const err: any = new Error(
+        data.error || data.message || `Request failed with status ${response.status}`
+      );
+      err.status = response.status;
+      if (data.code) err.code = data.code;
+      throw err;
     }
 
     return data as T;
@@ -393,4 +398,18 @@ export function buildMediaHlsUrl(masterPlaylistUrl: string): string {
     return masterPlaylistUrl;
   }
   return `${getApiBaseUrl()}${masterPlaylistUrl}`;
+}
+
+export async function classifyAccountAge(dateOfBirth: string, guardianEmail?: string) {
+  return apiRequest<{
+    success: boolean;
+    message: string;
+    user: any;
+  }>('/api/auth/classify-age', {
+    method: 'POST',
+    body: JSON.stringify({
+      dateOfBirth,
+      ...(guardianEmail ? { guardianEmail } : {}),
+    }),
+  });
 }

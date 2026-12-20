@@ -8,6 +8,7 @@ import { Navbar } from '../../components/Navbar';
 import { IrisEmblem } from '../../components/brand/Logo';
 import { UserPlus, AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { sanitizeReturnUrl } from '../../lib/api';
+import { computeClientAge } from '../../lib/age';
 
 function RegisterForm() {
   const router = useRouter();
@@ -25,19 +26,6 @@ function RegisterForm() {
   const [error, setError] = useState<string | null>(null);
   const [pendingConsentNotice, setPendingConsentNotice] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-
-  const computeClientAge = (dobStr: string): number | null => {
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dobStr.trim());
-    if (!m) return null;
-    const y = Number(m[1]);
-    const mo = Number(m[2]);
-    const d = Number(m[3]);
-    const now = new Date();
-    let age = now.getUTCFullYear() - y;
-    const mDiff = now.getUTCMonth() - (mo - 1);
-    if (mDiff < 0 || (mDiff === 0 && now.getUTCDate() < d)) age -= 1;
-    return age;
-  };
 
   const estimatedAge = dateOfBirth ? computeClientAge(dateOfBirth) : null;
   const isUnder16 = estimatedAge !== null && estimatedAge < 16;

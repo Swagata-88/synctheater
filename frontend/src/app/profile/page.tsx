@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '../../context/AuthContext';
 import { Navbar } from '../../components/Navbar';
 import { apiRequest } from '../../lib/api';
+import { AgeVerificationCard } from '../../components/auth/AgeVerificationCard';
 import { User, CheckCircle2, AlertCircle, Save } from 'lucide-react';
 
 export default function ProfilePage() {
@@ -96,6 +97,10 @@ export default function ProfilePage() {
               <span>{success}</span>
             </div>
           )}
+
+          <div className="mb-6">
+            <AgeVerificationCard showVerifiedStatus />
+          </div>
 
           <form onSubmit={handleSave} className="space-y-6">
             {/* Avatar Preview & Selection */}

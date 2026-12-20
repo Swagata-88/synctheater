@@ -69,6 +69,7 @@ function TheaterRoomContent() {
     messages,
     reactions,
     accessDenied,
+    retryJoinRoom,
     playbackState,
     currentTime,
     setCurrentTime,
@@ -125,13 +126,15 @@ function TheaterRoomContent() {
     updatePreferences({ theaterSetting: theme });
   };
 
-  // Access Denied Screen (Private Room / Token Required / Room Full)
+  // Access Denied Screen (Private Room / Token Required / Room Full / Age Verification)
   if (accessDenied.status) {
     return (
       <RoomAccessDenied
         slug={slug}
+        code={accessDenied.code}
         title={accessDenied.title}
         message={accessDenied.message}
+        onRetryJoin={retryJoinRoom}
       />
     );
   }

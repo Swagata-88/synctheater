@@ -4,15 +4,26 @@ import React from 'react';
 import { useRouter } from 'next/navigation';
 import { Lock } from 'lucide-react';
 import { Navbar } from '../Navbar';
+import { AgeVerificationCard } from '../auth/AgeVerificationCard';
+import { needsAgeClassification } from '../../lib/age';
 
 interface RoomAccessDeniedProps {
   slug: string;
+  code?: string;
   title?: string;
   message?: string;
+  onRetryJoin?: () => void;
 }
 
-export function RoomAccessDenied({ slug, title, message }: RoomAccessDeniedProps) {
+export function RoomAccessDenied({
+  slug,
+  code,
+  title,
+  message,
+  onRetryJoin,
+}: RoomAccessDeniedProps) {
   const router = useRouter();
+  const isAgeClassificationRequired = code === 'AGE_CLASSIFICATION_REQUIRED';
 
   const handleEnterCode = () => {
     const input = prompt('Paste invitation token or invitation link:');
@@ -43,13 +54,32 @@ export function RoomAccessDenied({ slug, title, message }: RoomAccessDeniedProps
             {message || 'This watch party is private. A valid invitation link is required to join.'}
           </p>
 
+          {isAgeClassificationRequired && (
+            <div className="mb-6 text-left">
+              <AgeVerificationCard
+                compact
+                onVerified={(updatedUser) => {
+                  if (
+                    !needsAgeClassification(updatedUser) &&
+                    updatedUser.consentStatus !== 'PENDING_GUARDIAN' &&
+                    updatedUser.consentStatus !== 'WITHDRAWN'
+                  ) {
+                    onRetryJoin?.();
+                  }
+                }}
+              />
+            </div>
+          )}
+
           <div className="space-y-3">
-            <button
-              onClick={handleEnterCode}
-              className="w-full py-3 px-4 rounded-xl text-sm font-bold btn-gold-primary transition-all cursor-pointer"
-            >
-              Enter Invitation Code
-            </button>
+            {!isAgeClassificationRequired && (
+              <button
+                onClick={handleEnterCode}
+                className="w-full py-3 px-4 rounded-xl text-sm font-bold btn-gold-primary transition-all cursor-pointer"
+              >
+                Enter Invitation Code
+              </button>
+            )}
 
             <button
               onClick={() => router.push('/dashboard')}

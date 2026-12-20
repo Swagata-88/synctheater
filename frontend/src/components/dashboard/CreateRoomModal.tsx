@@ -4,6 +4,8 @@ import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Lock, AlertCircle, CheckCircle2, Film, X } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
+import { needsAgeClassification } from '../../lib/age';
+import { AgeVerificationCard } from '../auth/AgeVerificationCard';
 
 interface CreateRoomModalProps {
   isOpen: boolean;
@@ -116,6 +118,18 @@ export function CreateRoomModal({ isOpen, onClose, user }: CreateRoomModalProps)
           <div className="mb-4 p-3 rounded-xl bg-red-950/60 border border-red-700/50 text-red-200 text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
             <span>{createError}</span>
+          </div>
+        )}
+
+        {(needsAgeClassification(user) ||
+          (createError && createError.includes('Age classification required'))) && (
+          <div className="mb-4">
+            <AgeVerificationCard
+              compact
+              onVerified={() => {
+                setCreateError(null);
+              }}
+            />
           </div>
         )}
 

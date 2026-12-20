@@ -41,6 +41,7 @@ export function useRoomSocket({ slug, inviteToken, user }: UseRoomSocketOptions)
   // Access Control & Error State
   const [accessDenied, setAccessDenied] = useState<{
     status: boolean;
+    code?: string;
     title?: string;
     message?: string;
   }>({ status: false });
@@ -182,21 +183,40 @@ export function useRoomSocket({ slug, inviteToken, user }: UseRoomSocketOptions)
 
     socket.on('ERROR', (err: any) => {
       console.warn('[Socket Room Error]', err);
-      if (err.code === 'ROOM_CLOSED' || err.message?.includes('closed by the host') || err.message?.includes('closed')) {
+      if (err.code === 'AGE_CLASSIFICATION_REQUIRED') {
         setAccessDenied({
           status: true,
+          code: err.code,
+          title: 'Age Eligibility Verification Required',
+          message:
+            err.message ||
+            'Age classification required: Please submit your date of birth to verify eligibility before accessing rooms, media, or Google Drive.',
+        });
+      } else if (err.code === 'GUARDIAN_CONSENT_REQUIRED' || err.code === 'GUARDIAN_CONSENT_WITHDRAWN') {
+        setAccessDenied({
+          status: true,
+          code: err.code,
+          title: 'Account Access Restricted',
+          message: err.message,
+        });
+      } else if (err.code === 'ROOM_CLOSED' || err.message?.includes('closed by the host') || err.message?.includes('closed')) {
+        setAccessDenied({
+          status: true,
+          code: err.code || 'ROOM_CLOSED',
           title: 'Theater Room Closed',
           message: err.message || 'This watch room has been closed by the host.',
         });
       } else if (err.code === 'INVITE_REQUIRED' || err.message?.includes('invitation')) {
         setAccessDenied({
           status: true,
+          code: err.code || 'INVITE_REQUIRED',
           title: 'Private Theater — Invitation Required',
           message: err.message || 'This watch party is private. A valid invitation link is required to enter.',
         });
       } else if (err.code === 'ROOM_FULL' || err.message?.includes('capacity')) {
         setAccessDenied({
           status: true,
+          code: err.code || 'ROOM_FULL',
           title: 'Theater Room Full',
           message: err.message || 'This room has reached its maximum viewer capacity.',
         });
@@ -382,12 +402,22 @@ export function useRoomSocket({ slug, inviteToken, user }: UseRoomSocketOptions)
     [socket]
   );
 
+  const retryJoinRoom = () => {
+    if (!slug) return;
+    setAccessDenied({ status: false });
+    if (!socket.connected) {
+      socket.connect();
+    }
+    socket.emit('JOIN_ROOM', { roomSlug: slug, inviteToken: inviteTokenRef.current });
+  };
+
   return {
     room,
     participants,
     messages,
     reactions,
     accessDenied,
+    retryJoinRoom,
     playbackState,
     currentTime,
     setCurrentTime,

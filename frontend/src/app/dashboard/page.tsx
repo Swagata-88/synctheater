@@ -10,6 +10,7 @@ import { CreateRoomModal } from '../../components/dashboard/CreateRoomModal';
 import { QuickJoinCard } from '../../components/dashboard/QuickJoinCard';
 import { RoomCard, DashboardRoomItem } from '../../components/dashboard/RoomCard';
 import { WatchHistorySection } from '../../components/dashboard/WatchHistorySection';
+import { AgeVerificationCard } from '../../components/auth/AgeVerificationCard';
 import { PlusCircle, Lock, Search, Tv, RotateCcw, Info, X } from 'lucide-react';
 
 function DashboardContent() {
@@ -102,6 +103,12 @@ function DashboardContent() {
       )}
 
       {/* Welcome Banner */}
+      {user && (
+        <div className="mb-6">
+          <AgeVerificationCard />
+        </div>
+      )}
+
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6 mb-10 pb-8 border-b border-[#353535]">
         <div>
           <div className="flex items-center gap-2 text-[#D6B56D] text-xs font-semibold uppercase tracking-wider mb-2">
