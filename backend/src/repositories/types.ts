@@ -11,6 +11,8 @@ import {
   RoomSession,
   ParticipantAttendance,
   HostTransferHistory,
+  GuardianConsentRecord,
+  GuardianConsentAuditLog,
 } from '../database/types';
 
 export interface InMemoryDbState {
@@ -26,6 +28,8 @@ export interface InMemoryDbState {
   sessions: RoomSession[];
   attendance: ParticipantAttendance[];
   hostTransfers: HostTransferHistory[];
+  guardianConsents?: GuardianConsentRecord[];
+  guardianConsentAuditLogs?: GuardianConsentAuditLog[];
 }
 
 export function createInitialInMemoryState(): InMemoryDbState {

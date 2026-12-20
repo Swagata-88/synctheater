@@ -303,7 +303,7 @@ export default function LandingPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-6 text-xs text-[#B9B9B9]">
+          <div className="flex flex-wrap items-center justify-center gap-6 text-xs text-[#B9B9B9]">
             <Link href="/dashboard" className="hover:text-[#D6B56D] transition-colors">
               Dashboard
             </Link>
@@ -312,6 +312,12 @@ export default function LandingPage() {
             </Link>
             <Link href="/login" className="hover:text-[#D6B56D] transition-colors">
               Sign In
+            </Link>
+            <Link href="/privacy-policy" className="hover:text-[#D6B56D] transition-colors">
+              Privacy Policy
+            </Link>
+            <Link href="/terms-of-service" className="hover:text-[#D6B56D] transition-colors">
+              Terms of Service
             </Link>
           </div>
 

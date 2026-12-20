@@ -181,6 +181,40 @@ export async function runPostgresMigrations(pool: Pool): Promise<void> {
       reset_at BIGINT NOT NULL
     );
 
+    -- Phase 18B: Age Eligibility & Guardian Consent Safeguards (Backward-Compatible)
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS age_band VARCHAR(20) DEFAULT 'UNVERIFIED';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_status VARCHAR(40) DEFAULT 'NOT_REQUIRED';
+
+    CREATE TABLE IF NOT EXISTS guardian_consents (
+      id VARCHAR(64) PRIMARY KEY,
+      user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      guardian_email_hash VARCHAR(64) NOT NULL,
+      consent_token_hash VARCHAR(64) UNIQUE NOT NULL,
+      withdrawal_token_hash VARCHAR(64) UNIQUE NOT NULL,
+      status VARCHAR(40) NOT NULL,
+      email_confirmed_at TIMESTAMPTZ,
+      adult_verified_at TIMESTAMPTZ,
+      relationship_confirmed_at TIMESTAMPTZ,
+      verification_provider VARCHAR(64),
+      verification_provider_ref VARCHAR(255),
+      expires_at TIMESTAMPTZ NOT NULL,
+      approved_at TIMESTAMPTZ,
+      withdrawn_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_guardian_consents_user_id ON guardian_consents(user_id);
+
+    CREATE TABLE IF NOT EXISTS guardian_consent_audit_logs (
+      id VARCHAR(64) PRIMARY KEY,
+      user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      consent_id VARCHAR(64) REFERENCES guardian_consents(id) ON DELETE SET NULL,
+      event_type VARCHAR(60) NOT NULL,
+      metadata JSONB,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_guardian_consent_audit_user ON guardian_consent_audit_logs(user_id);
+
     -- Production Performance & Query Optimization Indexes
     CREATE INDEX IF NOT EXISTS idx_rooms_slug ON rooms(slug);
     CREATE INDEX IF NOT EXISTS idx_rooms_owner_id ON rooms(owner_id);
@@ -203,6 +237,46 @@ export async function runPostgresMigrations(pool: Pool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_host_transfers_session ON host_transfer_history(session_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_open_attendance ON participant_attendance(session_id, user_id) WHERE left_at IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_open_attendance_guest ON participant_attendance(session_id, display_name) WHERE user_id IS NULL AND left_at IS NULL;
+
+    -- Media Compatibility Engine (MCE) Job Queue (Phase 20.2A)
+    CREATE TABLE IF NOT EXISTS media_rendition_jobs (
+      id VARCHAR(64) PRIMARY KEY,
+      room_id VARCHAR(64) REFERENCES rooms(id) ON DELETE SET NULL,
+      room_slug VARCHAR(120),
+      provider VARCHAR(30) NOT NULL DEFAULT 'GOOGLE_DRIVE',
+      source_file_id VARCHAR(255) NOT NULL,
+      source_fingerprint VARCHAR(255) NOT NULL,
+      idempotency_key VARCHAR(255) NOT NULL,
+      profile VARCHAR(64) NOT NULL DEFAULT 'aac_passthrough_v1',
+      status VARCHAR(32) NOT NULL DEFAULT 'QUEUED',
+      worker_id VARCHAR(128),
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      heartbeat_at TIMESTAMPTZ,
+      lease_expires_at TIMESTAMPTZ,
+      started_at TIMESTAMPTZ,
+      completed_at TIMESTAMPTZ,
+      cancelled_at TIMESTAMPTZ,
+      cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+      error_code VARCHAR(100),
+      error_message TEXT,
+      output_manifest_path TEXT,
+      probe_metadata JSONB,
+      metrics JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_jobs_status_created ON media_rendition_jobs(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_media_jobs_lease ON media_rendition_jobs(status, lease_expires_at);
+    CREATE INDEX IF NOT EXISTS idx_media_jobs_room_file ON media_rendition_jobs(room_id, source_file_id);
+    CREATE INDEX IF NOT EXISTS idx_media_jobs_worker ON media_rendition_jobs(worker_id);
+
+    -- Allow re-enqueueing FAILED/CANCELLED jobs while deduplicating active/completed jobs (Phase 20.2A.2)
+    ALTER TABLE media_rendition_jobs DROP CONSTRAINT IF EXISTS media_rendition_jobs_idempotency_key_key;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_media_jobs_active_idempotency
+      ON media_rendition_jobs(idempotency_key)
+      WHERE status NOT IN ('FAILED', 'CANCELLED');
 
     -- Migration Backfill for pre-existing active rooms without an activeSessionId
     DO $$
@@ -249,4 +323,8 @@ export async function runPostgresMigrations(pool: Pool): Promise<void> {
       throw new Error(`[Database Exception] Fatal schema migration failure in production: ${err.message}`);
     }
   }
+}
+
+export async function rollbackMediaRenditionJobsMigration(pool: Pool): Promise<void> {
+  await pool.query('DROP TABLE IF EXISTS media_rendition_jobs;');
 }

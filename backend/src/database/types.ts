@@ -1,4 +1,17 @@
 export type Role = 'USER' | 'ADMIN';
+export type AgeBand = 'UNVERIFIED' | 'AGE_16_17' | 'AGE_18_PLUS';
+export type ConsentStatus =
+  | 'NOT_REQUIRED'
+  | 'PENDING_GUARDIAN'
+  | 'EMAIL_CONFIRMED_PENDING_VERIFICATION'
+  | 'GUARDIAN_VERIFIED'
+  | 'WITHDRAWN';
+export type GuardianConsentRecordStatus =
+  | 'PENDING_EMAIL'
+  | 'EMAIL_CONFIRMED_PENDING_VERIFICATION'
+  | 'VERIFIED_APPROVED'
+  | 'WITHDRAWN'
+  | 'EXPIRED';
 export type RoomRole = 'OWNER' | 'MODERATOR' | 'PARTICIPANT';
 export type RoomPrivacy = 'PUBLIC' | 'PRIVATE';
 export type VideoProviderType = 'YOUTUBE' | 'DIRECT' | 'HLS' | 'GOOGLE_DRIVE' | 'UNSUPPORTED';
@@ -33,8 +46,38 @@ export interface User {
   resetToken: string | null;
   resetTokenExpiry: Date | null;
   role: Role;
+  ageBand?: AgeBand;
+  consentStatus?: ConsentStatus;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface GuardianConsentRecord {
+  id: string;
+  userId: string;
+  guardianEmailHash: string;
+  consentTokenHash: string;
+  withdrawalTokenHash: string;
+  status: GuardianConsentRecordStatus;
+  emailConfirmedAt: Date | null;
+  adultVerifiedAt: Date | null;
+  relationshipConfirmedAt: Date | null;
+  verificationProvider: string | null;
+  verificationProviderRef: string | null;
+  expiresAt: Date;
+  approvedAt: Date | null;
+  withdrawnAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface GuardianConsentAuditLog {
+  id: string;
+  userId: string;
+  consentId: string | null;
+  eventType: string;
+  metadata?: Record<string, unknown> | null;
+  createdAt: Date;
 }
 
 export interface UserProfile {

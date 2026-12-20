@@ -1,13 +1,14 @@
 import { Server } from 'socket.io';
 import { authService } from '../modules/auth/auth.service';
+import { db } from '../database';
 import { AuthenticatedSocket } from './types';
-import { setIoInstance, kickUserFromRoom, broadcastHostTransfer, broadcastRoomClosed } from './handlers/presence.manager';
+import { setIoInstance, kickUserFromRoom, broadcastHostTransfer, broadcastRoomClosed, revokeUserSocketSessions } from './handlers/presence.manager';
 import { registerRoomHandlers } from './handlers/room.handler';
 import { registerPlaybackHandlers } from './handlers/playback.handler';
 import { registerEmergencyHandlers } from './handlers/emergency.handler';
 import { registerChatHandlers } from './handlers/chat.handler';
 
-export { kickUserFromRoom, broadcastHostTransfer, broadcastRoomClosed };
+export { kickUserFromRoom, broadcastHostTransfer, broadcastRoomClosed, revokeUserSocketSessions };
 
 export function registerSocketGateway(io: Server) {
   setIoInstance(io);
@@ -22,9 +23,12 @@ export function registerSocketGateway(io: Server) {
       if (token) {
         try {
           const user = await authService.verifyToken(token);
-          socket.user = user;
+          const dbUser = await db.findUserById(user.userId);
+          if (dbUser && dbUser.consentStatus !== 'WITHDRAWN') {
+            socket.user = user;
+          }
         } catch (e) {
-          // Token invalid, allow as guest for public rooms
+          // Token invalid or lookup failed; leave socket unauthenticated
         }
       }
       next();

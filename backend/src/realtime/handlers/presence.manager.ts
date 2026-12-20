@@ -1,5 +1,6 @@
 import { Server } from 'socket.io';
 import { db } from '../../database';
+import { getConsentRestrictionDetails, isAccountRestrictedForConsent } from '../../modules/auth/age.service';
 import { AuthenticatedSocket, RoomPresence } from '../types';
 
 export const activePresence = new Map<string, RoomPresence>();
@@ -141,5 +142,112 @@ export async function broadcastRoomClosed(
       }
       activePresence.delete(room.id);
     }
+  }
+}
+
+export async function revokeUserSocketSessions(
+  targetUserId: string,
+  reason?: string
+): Promise<{ disconnectedSockets: number; affectedRooms: string[] }> {
+  if (!ioInstance) {
+    return { disconnectedSockets: 0, affectedRooms: [] };
+  }
+
+  let disconnectedSockets = 0;
+  const affectedRooms = new Set<string>();
+  const message =
+    reason || 'Access denied: Guardian consent has been withdrawn for this account.';
+
+  for (const clientSocket of ioInstance.sockets.sockets.values()) {
+    const authSocket = clientSocket as AuthenticatedSocket;
+    if (authSocket.user?.userId !== targetUserId) continue;
+
+    const roomId = authSocket.roomId;
+    const roomSlug = authSocket.roomSlug;
+
+    authSocket.emit('ERROR', {
+      code: 'GUARDIAN_CONSENT_WITHDRAWN',
+      message,
+    });
+
+    if (roomId && roomSlug) {
+      affectedRooms.add(roomSlug);
+      const roomChannel = `room:${roomSlug}`;
+      authSocket.leave(roomChannel);
+      authSocket.roomId = undefined;
+      authSocket.roomSlug = undefined;
+
+      const presence = activePresence.get(roomId);
+      if (presence) {
+        const userSet = presence.userSockets.get(targetUserId);
+        if (userSet) {
+          userSet.delete(authSocket.id);
+          if (userSet.size === 0) {
+            presence.userSockets.delete(targetUserId);
+          }
+        }
+        const pendingTimeout = presence.disconnectTimeouts.get(targetUserId);
+        if (pendingTimeout) {
+          clearTimeout(pendingTimeout);
+          presence.disconnectTimeouts.delete(targetUserId);
+        }
+      }
+
+      try {
+        const updatedParticipants = await db.listParticipants(roomId);
+        ioInstance.to(roomChannel).emit('USER_LEFT', {
+          userId: targetUserId,
+          username: authSocket.user?.username || 'Participant',
+          participants: updatedParticipants,
+        });
+      } catch {
+        // Best-effort room presence broadcast
+      }
+    }
+
+    authSocket.disconnect(true);
+    disconnectedSockets += 1;
+  }
+
+  return {
+    disconnectedSockets,
+    affectedRooms: Array.from(affectedRooms),
+  };
+}
+
+export async function assertSocketConsentEligible(
+  socket: AuthenticatedSocket
+): Promise<{ eligible: true } | { eligible: false; code: string; message: string }> {
+  if (!socket.user?.userId) {
+    return {
+      eligible: false,
+      code: 'UNAUTHENTICATED',
+      message: 'Authentication required. Please sign in to access private watch rooms.',
+    };
+  }
+  try {
+    const userRecord = await db.findUserById(socket.user.userId);
+    if (!userRecord) {
+      return {
+        eligible: false,
+        code: 'UNAUTHENTICATED',
+        message: 'Authentication required. User account not found.',
+      };
+    }
+    if (isAccountRestrictedForConsent(userRecord)) {
+      const details = getConsentRestrictionDetails(userRecord);
+      return {
+        eligible: false,
+        code: details.code,
+        message: details.message,
+      };
+    }
+    return { eligible: true };
+  } catch {
+    return {
+      eligible: false,
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'Unable to verify account eligibility at this time. Please try again later.',
+    };
   }
 }

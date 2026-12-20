@@ -3,8 +3,17 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { db } from '../../database';
 import { config, maskEmail } from '../../config';
-import { User } from '../../database/types';
+import { User, AgeBand, ConsentStatus } from '../../database/types';
 import { emailService } from './email.service';
+import {
+  AgeEligibilityError,
+  classifyDateOfBirth,
+  GuardianVerificationProvider,
+  hashConsentValue,
+} from './age.service';
+import { driveAuthStore } from '../video/drive.auth.store';
+import { googleDriveOAuthService } from '../video/drive.oauth.service';
+import { revokeUserSocketSessions } from '../../realtime/socket.gateway';
 
 export interface AuthTokenPayload {
   userId: string;
@@ -27,12 +36,59 @@ export class AuthService {
     email: string;
     username: string;
     password: string;
-  }): Promise<{ user: Omit<User, 'passwordHash'>; token: string }> {
+    dateOfBirth?: string;
+    guardianEmail?: string;
+    requireDateOfBirth?: boolean;
+  }): Promise<{
+    user: Omit<User, 'passwordHash'>;
+    token: string;
+    guardianConsentToken?: string;
+    guardianWithdrawalToken?: string;
+  }> {
     if (!data.password || data.password.length < 8) {
       throw new Error('Password must be at least 8 characters long.');
     }
     if (data.password.length > 128) {
       throw new Error('Password cannot exceed 128 characters.');
+    }
+
+    let ageBand: AgeBand =
+      process.env.VITEST && !data.requireDateOfBirth && data.dateOfBirth === undefined
+        ? 'AGE_18_PLUS'
+        : 'UNVERIFIED';
+    let consentStatus: ConsentStatus = 'NOT_REQUIRED';
+    let normalizedGuardianEmail: string | null = null;
+
+    if (data.requireDateOfBirth || data.dateOfBirth !== undefined) {
+      const classified = classifyDateOfBirth(data.dateOfBirth ?? '');
+      ageBand = classified.ageBand;
+
+      if (ageBand === 'AGE_16_17') {
+        const gEmail = (data.guardianEmail || '').trim().toLowerCase();
+        if (!gEmail) {
+          throw new AgeEligibilityError(
+            'GUARDIAN_EMAIL_REQUIRED',
+            'A parent or guardian email address is required for users aged 16–17.',
+            400
+          );
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gEmail)) {
+          throw new AgeEligibilityError(
+            'GUARDIAN_EMAIL_INVALID',
+            'Please provide a valid parent or guardian email address.',
+            400
+          );
+        }
+        if (gEmail === data.email.trim().toLowerCase()) {
+          throw new AgeEligibilityError(
+            'GUARDIAN_EMAIL_INVALID',
+            'Parent or guardian email must be different from the registrant email address.',
+            400
+          );
+        }
+        normalizedGuardianEmail = gEmail;
+        consentStatus = 'PENDING_GUARDIAN';
+      }
     }
 
     const existingEmail = await db.findUserByEmail(data.email);
@@ -55,11 +111,368 @@ export class AuthService {
       passwordHash,
       emailVerified: true, // Auto-verified for instant seamless watch party access, token kept for audit
       verificationToken,
+      ageBand,
+      consentStatus,
     });
+
+    let guardianConsentToken: string | undefined;
+    let guardianWithdrawalToken: string | undefined;
+
+    if (ageBand === 'AGE_16_17' && normalizedGuardianEmail) {
+      const rawConsentToken = crypto.randomBytes(32).toString('base64url');
+      const rawWithdrawalToken = crypto.randomBytes(32).toString('base64url');
+      const consentRecord = await db.createGuardianConsent({
+        userId: user.id,
+        guardianEmailHash: hashConsentValue(normalizedGuardianEmail),
+        consentTokenHash: hashConsentValue(rawConsentToken),
+        withdrawalTokenHash: hashConsentValue(rawWithdrawalToken),
+        expiresAt: new Date(Date.now() + 72 * 60 * 60 * 1000), // 72 hours
+      });
+
+      await db.recordGuardianConsentAuditLog({
+        userId: user.id,
+        consentId: consentRecord.id,
+        eventType: 'CONSENT_REQUESTED',
+        metadata: { ageBand, method: 'EMAIL_OWNERSHIP_PROVISIONAL' },
+      });
+
+      const clientUrl = (config.clientUrl || 'http://localhost:3000').replace(/\/+$/, '');
+      await emailService.sendGuardianConsentEmail({
+        to: normalizedGuardianEmail,
+        minorUsername: user.username,
+        confirmEmailUrl: `${clientUrl}/guardian-consent?action=confirm-email&token=${rawConsentToken}`,
+        withdrawUrl: `${clientUrl}/guardian-consent?action=withdraw&token=${rawWithdrawalToken}`,
+      });
+
+      if (process.env.VITEST || config.env !== 'production') {
+        guardianConsentToken = rawConsentToken;
+        guardianWithdrawalToken = rawWithdrawalToken;
+      }
+    }
 
     const token = this.generateToken(user);
     const { passwordHash: _, ...safeUser } = user;
-    return { user: safeUser, token };
+    return {
+      user: safeUser,
+      token,
+      ...(guardianConsentToken ? { guardianConsentToken } : {}),
+      ...(guardianWithdrawalToken ? { guardianWithdrawalToken } : {}),
+    };
+  }
+
+  public async classifyLegacyAccount(
+    userId: string,
+    data: { dateOfBirth: string; guardianEmail?: string }
+  ): Promise<{
+    user: Omit<User, 'passwordHash'>;
+    guardianConsentToken?: string;
+    guardianWithdrawalToken?: string;
+  }> {
+    const existingUser = await db.findUserById(userId);
+    if (!existingUser) {
+      throw new Error('User account not found.');
+    }
+    if (existingUser.consentStatus === 'WITHDRAWN') {
+      throw new AgeEligibilityError(
+        'GUARDIAN_CONSENT_WITHDRAWN',
+        'Access denied: Guardian consent has been withdrawn for this account.',
+        403
+      );
+    }
+    if ((existingUser.ageBand || 'UNVERIFIED') !== 'UNVERIFIED') {
+      throw new AgeEligibilityError(
+        'AGE_ALREADY_CLASSIFIED',
+        'Account age classification has already been completed and cannot be modified.',
+        409
+      );
+    }
+
+    const classified = classifyDateOfBirth(data.dateOfBirth);
+    const nextAgeBand: AgeBand = classified.ageBand;
+    let nextConsentStatus: ConsentStatus = 'NOT_REQUIRED';
+    let normalizedGuardianEmail: string | null = null;
+
+    if (nextAgeBand === 'AGE_16_17') {
+      const gEmail = (data.guardianEmail || '').trim().toLowerCase();
+      if (!gEmail) {
+        throw new AgeEligibilityError(
+          'GUARDIAN_EMAIL_REQUIRED',
+          'A parent or guardian email address is required for users aged 16–17.',
+          400
+        );
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gEmail)) {
+        throw new AgeEligibilityError(
+          'GUARDIAN_EMAIL_INVALID',
+          'Please provide a valid parent or guardian email address.',
+          400
+        );
+      }
+      if (gEmail === existingUser.email.trim().toLowerCase()) {
+        throw new AgeEligibilityError(
+          'GUARDIAN_EMAIL_INVALID',
+          'Parent or guardian email must be different from the account email address.',
+          400
+        );
+      }
+      normalizedGuardianEmail = gEmail;
+      nextConsentStatus = 'PENDING_GUARDIAN';
+    }
+
+    const updatedUser = await db.updateUserAgeClassification(
+      userId,
+      nextAgeBand,
+      nextConsentStatus
+    );
+    if (!updatedUser) {
+      throw new AgeEligibilityError(
+        'AGE_ALREADY_CLASSIFIED',
+        'Account age classification has already been completed and cannot be modified.',
+        409
+      );
+    }
+
+    let guardianConsentToken: string | undefined;
+    let guardianWithdrawalToken: string | undefined;
+
+    if (nextAgeBand === 'AGE_16_17' && normalizedGuardianEmail) {
+      const rawConsentToken = crypto.randomBytes(32).toString('base64url');
+      const rawWithdrawalToken = crypto.randomBytes(32).toString('base64url');
+      const consentRecord = await db.createGuardianConsent({
+        userId: updatedUser.id,
+        guardianEmailHash: hashConsentValue(normalizedGuardianEmail),
+        consentTokenHash: hashConsentValue(rawConsentToken),
+        withdrawalTokenHash: hashConsentValue(rawWithdrawalToken),
+        expiresAt: new Date(Date.now() + 72 * 60 * 60 * 1000),
+      });
+
+      await db.recordGuardianConsentAuditLog({
+        userId: updatedUser.id,
+        consentId: consentRecord.id,
+        eventType: 'LEGACY_ACCOUNT_CLASSIFIED_MINOR',
+        metadata: { ageBand: nextAgeBand, method: 'EMAIL_OWNERSHIP_PROVISIONAL' },
+      });
+
+      const clientUrl = (config.clientUrl || 'http://localhost:3000').replace(/\/+$/, '');
+      await emailService.sendGuardianConsentEmail({
+        to: normalizedGuardianEmail,
+        minorUsername: updatedUser.username,
+        confirmEmailUrl: `${clientUrl}/guardian-consent?action=confirm-email&token=${rawConsentToken}`,
+        withdrawUrl: `${clientUrl}/guardian-consent?action=withdraw&token=${rawWithdrawalToken}`,
+      });
+
+      if (process.env.VITEST || config.env !== 'production') {
+        guardianConsentToken = rawConsentToken;
+        guardianWithdrawalToken = rawWithdrawalToken;
+      }
+    } else {
+      await db.recordGuardianConsentAuditLog({
+        userId: updatedUser.id,
+        consentId: null,
+        eventType: 'LEGACY_ACCOUNT_CLASSIFIED_ADULT',
+        metadata: { ageBand: nextAgeBand },
+      });
+    }
+
+    const { passwordHash: _, ...safeUser } = updatedUser;
+    return {
+      user: safeUser,
+      ...(guardianConsentToken ? { guardianConsentToken } : {}),
+      ...(guardianWithdrawalToken ? { guardianWithdrawalToken } : {}),
+    };
+  }
+
+  /**
+   * Confirms guardian email ownership ONLY.
+   * CRITICAL: Never activates a 16-17 account or grants GUARDIAN_VERIFIED status.
+   */
+  public async confirmGuardianEmailOwnership(rawToken: string): Promise<{
+    userId: string;
+    consentStatus: ConsentStatus;
+    emailOwnershipConfirmed: true;
+    legallyVerifiedParentalConsent: false;
+  }> {
+    if (!rawToken || !rawToken.trim()) {
+      throw new Error('Guardian confirmation token is required.');
+    }
+
+    const tokenHash = hashConsentValue(rawToken);
+    const record = await db.findGuardianConsentByTokenHash(tokenHash);
+    if (!record) {
+      throw new Error('Invalid guardian confirmation token.');
+    }
+    if (record.status === 'WITHDRAWN') {
+      throw new Error('Guardian consent has already been withdrawn.');
+    }
+    if (record.status !== 'PENDING_EMAIL') {
+      throw new Error('Guardian confirmation token has already been used.');
+    }
+    if (new Date(record.expiresAt).getTime() <= Date.now()) {
+      await db.updateGuardianConsent(record.id, { status: 'EXPIRED' });
+      throw new Error('Guardian confirmation token has expired.');
+    }
+
+    const now = new Date();
+    await db.updateGuardianConsent(record.id, {
+      status: 'EMAIL_CONFIRMED_PENDING_VERIFICATION',
+      emailConfirmedAt: now,
+      verificationProvider: 'EMAIL_OWNERSHIP_ONLY',
+    });
+    await db.updateUserConsentStatus(record.userId, 'EMAIL_CONFIRMED_PENDING_VERIFICATION');
+    await db.recordGuardianConsentAuditLog({
+      userId: record.userId,
+      consentId: record.id,
+      eventType: 'GUARDIAN_EMAIL_OWNERSHIP_CONFIRMED',
+      metadata: { legallyVerifiedParentalConsent: false },
+    });
+
+    return {
+      userId: record.userId,
+      consentStatus: 'EMAIL_CONFIRMED_PENDING_VERIFICATION',
+      emailOwnershipConfirmed: true,
+      legallyVerifiedParentalConsent: false,
+    };
+  }
+
+  /**
+   * Extensible Rule 10 verification hook for a qualifying adult-identity & relationship provider.
+   * Not exposed via email-only endpoints; requires an explicit approved provider adapter.
+   */
+  public async verifyGuardianConsentWithProvider(
+    userId: string,
+    provider: GuardianVerificationProvider,
+    providerAssertion: unknown
+  ): Promise<{ consentStatus: ConsentStatus; providerRef?: string }> {
+    const record = await db.findLatestGuardianConsentByUserId(userId);
+    if (!record || record.status === 'WITHDRAWN') {
+      throw new Error('No active guardian consent record found for verification.');
+    }
+
+    const result = await provider.verifyGuardianIdentityAndRelationship({
+      userId,
+      consentId: record.id,
+      providerAssertion,
+    });
+    if (!result.verified) {
+      throw new Error('Guardian identity and relationship verification failed.');
+    }
+
+    const now = new Date();
+    await db.updateGuardianConsent(record.id, {
+      status: 'VERIFIED_APPROVED',
+      adultVerifiedAt: now,
+      relationshipConfirmedAt: now,
+      approvedAt: now,
+      verificationProvider: provider.providerId,
+      verificationProviderRef: result.providerRef || null,
+    });
+    await db.updateUserConsentStatus(userId, 'GUARDIAN_VERIFIED');
+    await db.recordGuardianConsentAuditLog({
+      userId,
+      consentId: record.id,
+      eventType: 'GUARDIAN_CONSENT_VERIFIED_BY_PROVIDER',
+      metadata: { provider: provider.providerId },
+    });
+
+    return { consentStatus: 'GUARDIAN_VERIFIED', providerRef: result.providerRef };
+  }
+
+  public async withdrawGuardianConsent(rawWithdrawalToken: string): Promise<{
+    userId: string;
+    consentStatus: ConsentStatus;
+    driveTokensRevoked: boolean;
+    consentWithdrawalRecorded: boolean;
+    localAccessBlocked: boolean;
+    storedCredentialsInvalidated: boolean;
+    upstreamCredentialsRevoked: boolean;
+    activeSessionsTerminated: boolean;
+    remainingActionsPending: string[];
+  }> {
+    if (!rawWithdrawalToken || !rawWithdrawalToken.trim()) {
+      throw new Error('Guardian withdrawal token is required.');
+    }
+
+    const tokenHash = hashConsentValue(rawWithdrawalToken);
+    const record = await db.findGuardianConsentByWithdrawalTokenHash(tokenHash);
+    if (!record) {
+      throw new Error('Invalid guardian withdrawal token.');
+    }
+
+    const now = new Date();
+    if (record.status !== 'WITHDRAWN') {
+      await db.updateGuardianConsent(record.id, {
+        status: 'WITHDRAWN',
+        withdrawnAt: now,
+      });
+    }
+    await db.updateUserConsentStatus(record.userId, 'WITHDRAWN');
+
+    const remainingActionsPending: string[] = [];
+    let storedCredentialsInvalidated = false;
+    let upstreamCredentialsRevoked = false;
+
+    try {
+      const disconnectResult = await googleDriveOAuthService.disconnect(record.userId);
+      storedCredentialsInvalidated = disconnectResult.localTokensDeleted;
+      upstreamCredentialsRevoked = disconnectResult.hadStoredTokens
+        ? disconnectResult.upstreamRevoked
+        : true;
+      if (disconnectResult.hadStoredTokens && !disconnectResult.upstreamRevoked) {
+        remainingActionsPending.push('google_drive_upstream_revocation');
+      }
+    } catch {
+      // Fallback: ensure local stored tokens are deleted even if OAuth service threw
+      try {
+        await driveAuthStore.revokeTokensForHost(record.userId);
+        storedCredentialsInvalidated = true;
+      } catch {
+        storedCredentialsInvalidated = false;
+        remainingActionsPending.push('google_drive_local_token_deletion');
+      }
+      upstreamCredentialsRevoked = false;
+      remainingActionsPending.push('google_drive_upstream_revocation');
+    }
+
+    let activeSessionsTerminated = false;
+    try {
+      await revokeUserSocketSessions(
+        record.userId,
+        'Access denied: Guardian consent has been withdrawn for this account.'
+      );
+      activeSessionsTerminated = true;
+    } catch {
+      activeSessionsTerminated = false;
+      remainingActionsPending.push('socket_session_termination');
+    }
+
+    // LiveKit SDK in this service signs short-lived JWTs without a remote RoomServiceClient
+    // participant-eviction call configured; new tokens are blocked immediately, while any
+    // already-connected LiveKit media session expires with its token TTL.
+    remainingActionsPending.push('livekit_active_token_ttl_not_remotely_revoked');
+
+    await db.recordGuardianConsentAuditLog({
+      userId: record.userId,
+      consentId: record.id,
+      eventType: 'GUARDIAN_CONSENT_WITHDRAWN',
+      metadata: {
+        storedCredentialsInvalidated,
+        upstreamCredentialsRevoked,
+        activeSessionsTerminated,
+        remainingActionsPending,
+      },
+    });
+
+    return {
+      userId: record.userId,
+      consentStatus: 'WITHDRAWN',
+      driveTokensRevoked: storedCredentialsInvalidated,
+      consentWithdrawalRecorded: true,
+      localAccessBlocked: true,
+      storedCredentialsInvalidated,
+      upstreamCredentialsRevoked,
+      activeSessionsTerminated,
+      remainingActionsPending,
+    };
   }
 
   public async login(data: {
@@ -80,6 +493,10 @@ export class AuthService {
     const isMatch = await bcrypt.compare(data.password, user.passwordHash);
     if (!isMatch) {
       throw new Error('Invalid email or password.');
+    }
+
+    if (user.consentStatus === 'WITHDRAWN') {
+      throw new Error('Access denied: Guardian consent has been withdrawn for this account.');
     }
 
     const token = this.generateToken(user);

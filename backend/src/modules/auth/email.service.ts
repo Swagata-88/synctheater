@@ -109,6 +109,47 @@ export class EmailService {
       return { sent: false, reason: error.message };
     }
   }
+
+  public async sendGuardianConsentEmail(params: {
+    to: string;
+    minorUsername: string;
+    confirmEmailUrl: string;
+    withdrawUrl: string;
+  }): Promise<{ sent: boolean; reason?: string }> {
+    if (!isSmtpConfigured() || !this.transporter) {
+      console.warn(
+        `[EmailService:AdminAlert] SMTP is not configured on this server. Guardian consent email for ${maskEmail(params.to)} could not be dispatched.`
+      );
+      return { sent: false, reason: 'SMTP_NOT_CONFIGURED' };
+    }
+
+    try {
+      await this.transporter.sendMail({
+        from: config.smtp.from,
+        to: params.to,
+        subject: 'SYNCTHEATER Guardian Email Confirmation & Consent Notice',
+        text: [
+          `Hello,`,
+          ``,
+          `A SYNCTHEATER account (${params.minorUsername}) was registered indicating an age of 16–17 and listed your email address as a parent or lawful guardian.`,
+          ``,
+          `IMPORTANT NOTICE: Clicking the confirmation link below ONLY confirms ownership of this email address. Under Indian data-protection law (DPDP Act, 2023), email confirmation alone does NOT constitute legally verified parental consent, and the account remains restricted from rooms, chat, voice/video, and Google Drive until qualifying adult-identity and relationship verification is completed.`,
+          ``,
+          `Confirm guardian email ownership (single-use, expires in 72 hours):`,
+          `${params.confirmEmailUrl}`,
+          ``,
+          `Withdraw consent / keep account deactivated at any time:`,
+          `${params.withdrawUrl}`,
+        ].join('\n'),
+      });
+
+      console.log(`[EmailService] Guardian consent notice dispatched to ${maskEmail(params.to)}`);
+      return { sent: true };
+    } catch (error: any) {
+      console.error(`[EmailService:Error] Failed to send guardian consent email to ${maskEmail(params.to)}:`, error.message);
+      return { sent: false, reason: error.message };
+    }
+  }
 }
 
 export const emailService = EmailService.getInstance();

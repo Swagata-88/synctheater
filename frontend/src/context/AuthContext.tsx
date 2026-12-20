@@ -8,6 +8,13 @@ export interface User {
   email: string;
   username: string;
   role: string;
+  ageBand?: 'UNVERIFIED' | 'AGE_16_17' | 'AGE_18_PLUS';
+  consentStatus?:
+    | 'NOT_REQUIRED'
+    | 'PENDING_GUARDIAN'
+    | 'EMAIL_CONFIRMED_PENDING_VERIFICATION'
+    | 'GUARDIAN_VERIFIED'
+    | 'WITHDRAWN';
   createdAt: string;
 }
 
@@ -29,7 +36,13 @@ interface AuthContextType {
   preferences: UserPreference | null;
   isLoading: boolean;
   login: (identifier: string, password: string) => Promise<void>;
-  register: (email: string, username: string, password: string) => Promise<void>;
+  register: (
+    email: string,
+    username: string,
+    password: string,
+    dateOfBirth: string,
+    guardianEmail?: string
+  ) => Promise<{ user: User }>;
   logout: () => void;
   refreshUser: () => Promise<void>;
   updatePreferences: (newPrefs: Partial<UserPreference>) => Promise<void>;
@@ -94,7 +107,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const register = async (email: string, username: string, password: string) => {
+  const register = async (
+    email: string,
+    username: string,
+    password: string,
+    dateOfBirth: string,
+    guardianEmail?: string
+  ) => {
     setIsLoading(true);
     try {
       const res = await apiRequest<{
@@ -102,11 +121,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user: User;
       }>('/api/auth/register', {
         method: 'POST',
-        body: JSON.stringify({ email, username, password }),
+        body: JSON.stringify({
+          email,
+          username,
+          password,
+          dateOfBirth,
+          ...(guardianEmail ? { guardianEmail } : {}),
+        }),
       });
 
       setStoredToken(res.token);
       await refreshUser();
+      return { user: res.user };
     } finally {
       setIsLoading(false);
     }

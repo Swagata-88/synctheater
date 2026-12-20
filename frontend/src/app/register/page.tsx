@@ -17,15 +17,51 @@ function RegisterForm() {
   const { register } = useAuth();
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
+  const [dateOfBirth, setDateOfBirth] = useState('');
+  const [guardianEmail, setGuardianEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingConsentNotice, setPendingConsentNotice] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+
+  const computeClientAge = (dobStr: string): number | null => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dobStr.trim());
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const now = new Date();
+    let age = now.getUTCFullYear() - y;
+    const mDiff = now.getUTCMonth() - (mo - 1);
+    if (mDiff < 0 || (mDiff === 0 && now.getUTCDate() < d)) age -= 1;
+    return age;
+  };
+
+  const estimatedAge = dateOfBirth ? computeClientAge(dateOfBirth) : null;
+  const isUnder16 = estimatedAge !== null && estimatedAge < 16;
+  const isAge16To17 = estimatedAge !== null && estimatedAge >= 16 && estimatedAge < 18;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setPendingConsentNotice(null);
+
+    if (!dateOfBirth) {
+      setError('Date of birth is required.');
+      return;
+    }
+
+    if (isUnder16) {
+      setError('You must be at least 16 years old to create a SYNCTHEATER account.');
+      return;
+    }
+
+    if (isAge16To17 && !guardianEmail.trim()) {
+      setError('A parent or guardian email address is required for users aged 16–17.');
+      return;
+    }
 
     if (password !== confirmPassword) {
       setError('Passwords do not match.');
@@ -39,7 +75,19 @@ function RegisterForm() {
 
     setIsLoading(true);
     try {
-      await register(email, username, password);
+      const res = await register(
+        email,
+        username,
+        password,
+        dateOfBirth,
+        isAge16To17 ? guardianEmail.trim() : undefined
+      );
+      if (res?.user?.consentStatus === 'PENDING_GUARDIAN') {
+        setPendingConsentNotice(
+          'Your 16–17 account has been created in restricted mode. A notice was sent to your guardian email. Note: clicking that link only confirms email ownership; your account remains restricted from rooms, chat, voice/video, and Google Drive until qualifying guardian identity and relationship verification is available.'
+        );
+        return;
+      }
       if (safeReturnUrl) {
         router.push(safeReturnUrl);
       } else {
@@ -79,6 +127,12 @@ function RegisterForm() {
           </div>
         )}
 
+        {pendingConsentNotice && (
+          <div className="mb-6 p-3.5 rounded-xl bg-amber-950/50 border border-amber-600/50 text-amber-100 text-xs leading-relaxed">
+            {pendingConsentNotice}
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-semibold text-[#B9B9B9] uppercase tracking-wider mb-1.5">
@@ -107,6 +161,57 @@ function RegisterForm() {
               className="w-full px-4 py-3 rounded-xl bg-[#111111] border border-[#353535] focus:border-[#D6B56D] text-[#FFFFFF] placeholder-[#777777] text-sm outline-none transition-colors"
             />
           </div>
+
+          <div>
+            <label
+              htmlFor="register-dob"
+              className="block text-xs font-semibold text-[#B9B9B9] uppercase tracking-wider mb-1.5"
+            >
+              Date of Birth (16+ Required)
+            </label>
+            <input
+              id="register-dob"
+              type="date"
+              required
+              value={dateOfBirth}
+              onChange={(e) => setDateOfBirth(e.target.value)}
+              className="w-full px-4 py-3 rounded-xl bg-[#111111] border border-[#353535] focus:border-[#D6B56D] text-[#FFFFFF] text-sm outline-none transition-colors"
+            />
+            <p className="text-[11px] text-[#777777] mt-1">
+              Used only on the server to classify eligibility (16–17 or 18+); raw birth date is not stored.
+            </p>
+          </div>
+
+          {isUnder16 && (
+            <div className="p-3 rounded-xl bg-red-950/40 border border-red-700/50 text-red-200 text-xs">
+              SYNCTHEATER requires users to be at least 16 years old.
+            </div>
+          )}
+
+          {isAge16To17 && (
+            <div className="space-y-2 p-3.5 rounded-xl bg-[#141414] border border-[#D6B56D]/40">
+              <label
+                htmlFor="register-guardian-email"
+                className="block text-xs font-semibold text-[#D6B56D] uppercase tracking-wider"
+              >
+                Parent / Guardian Email (Required for Ages 16–17)
+              </label>
+              <input
+                id="register-guardian-email"
+                type="email"
+                required
+                value={guardianEmail}
+                onChange={(e) => setGuardianEmail(e.target.value)}
+                placeholder="guardian@domain.com"
+                className="w-full px-4 py-2.5 rounded-xl bg-[#111111] border border-[#353535] focus:border-[#D6B56D] text-[#FFFFFF] placeholder-[#777777] text-sm outline-none transition-colors"
+              />
+              <p className="text-[11px] text-[#B9B9B9] leading-relaxed">
+                Email confirmation only confirms guardian email ownership and does not legally verify
+                adult identity or relationship under Indian law. Accounts for ages 16–17 remain
+                restricted until qualifying guardian verification is available.
+              </p>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-semibold text-[#B9B9B9] uppercase tracking-wider mb-1.5">

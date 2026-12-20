@@ -18,6 +18,13 @@ export interface User {
   username: string;
   avatarUrl?: string | null;
   role?: string;
+  ageBand?: 'UNVERIFIED' | 'AGE_16_17' | 'AGE_18_PLUS';
+  consentStatus?:
+    | 'NOT_REQUIRED'
+    | 'PENDING_GUARDIAN'
+    | 'EMAIL_CONFIRMED_PENDING_VERIFICATION'
+    | 'GUARDIAN_VERIFIED'
+    | 'WITHDRAWN';
 }
 
 export interface RoomParticipant {

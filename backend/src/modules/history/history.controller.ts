@@ -1,6 +1,6 @@
 import { Router, Response } from 'express';
 import { db } from '../../database';
-import { authenticate, AuthenticatedRequest } from '../auth/auth.middleware';
+import { authenticate, AuthenticatedRequest, requireEligibleConsent } from '../auth/auth.middleware';
 
 export const historyRouter = Router();
 
@@ -9,7 +9,7 @@ export const historyRouter = Router();
  * Returns the authenticated user's personal watch history with pagination,
  * total session durations, user role badges, and participant metrics.
  */
-historyRouter.get('/my', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+historyRouter.get('/my', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const page = Math.max(parseInt(req.query.page as string, 10) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 20, 1), 100);
@@ -40,7 +40,7 @@ historyRouter.get('/my', authenticate, async (req: AuthenticatedRequest, res: Re
  * Returns comprehensive details for a specific watch session (including attendee intervals
  * and host transfers), strictly enforcing authorization (requester must have attended or hosted).
  */
-historyRouter.get('/:sessionId', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+historyRouter.get('/:sessionId', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { sessionId } = req.params;
     const details = await db.getSessionDetails(sessionId, req.user!.userId);

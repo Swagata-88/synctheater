@@ -1,5 +1,14 @@
 import { Pool } from 'pg';
-import { User, UserProfile, UserPreference, Role } from '../database/types';
+import {
+  User,
+  UserProfile,
+  UserPreference,
+  Role,
+  AgeBand,
+  ConsentStatus,
+  GuardianConsentRecord,
+  GuardianConsentAuditLog,
+} from '../database/types';
 import { InMemoryDbState } from './types';
 import { FallbackStorage } from './fallback.storage';
 
@@ -18,6 +27,8 @@ export class UserRepository {
     role?: Role;
     emailVerified?: boolean;
     verificationToken?: string | null;
+    ageBand?: AgeBand;
+    consentStatus?: ConsentStatus;
   }): Promise<User> {
     const user: User = {
       id: Math.random().toString(36).substring(2) + Date.now().toString(36),
@@ -29,6 +40,8 @@ export class UserRepository {
       resetToken: null,
       resetTokenExpiry: null,
       role: data.role || 'USER',
+      ageBand: data.ageBand || 'UNVERIFIED',
+      consentStatus: data.consentStatus || 'NOT_REQUIRED',
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -36,8 +49,8 @@ export class UserRepository {
     const pool = this.getPool();
     if (this.isConnected() && pool) {
       await pool.query(
-        `INSERT INTO users (id, email, username, password_hash, email_verified, verification_token, reset_token, reset_token_expiry, role, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        `INSERT INTO users (id, email, username, password_hash, email_verified, verification_token, reset_token, reset_token_expiry, role, age_band, consent_status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           user.id,
           user.email,
@@ -48,6 +61,8 @@ export class UserRepository {
           user.resetToken,
           user.resetTokenExpiry,
           user.role,
+          user.ageBand,
+          user.consentStatus,
           user.createdAt,
           user.updatedAt,
         ]
@@ -362,6 +377,259 @@ export class UserRepository {
     return updated;
   }
 
+  public async updateUserConsentStatus(userId: string, consentStatus: ConsentStatus): Promise<void> {
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      await pool.query(
+        `UPDATE users SET consent_status = $1, updated_at = NOW() WHERE id = $2`,
+        [consentStatus, userId]
+      );
+      return;
+    }
+    const idx = this.inMemoryDb.users.findIndex((u) => u.id === userId);
+    if (idx !== -1) {
+      this.inMemoryDb.users[idx].consentStatus = consentStatus;
+      this.inMemoryDb.users[idx].updatedAt = new Date();
+      this.storage.persist(this.inMemoryDb);
+    }
+  }
+
+  public async updateUserAgeClassification(
+    userId: string,
+    ageBand: AgeBand,
+    consentStatus: ConsentStatus
+  ): Promise<User | null> {
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      const res = await pool.query(
+        `UPDATE users
+         SET age_band = $1, consent_status = $2, updated_at = NOW()
+         WHERE id = $3 AND (age_band IS NULL OR age_band = 'UNVERIFIED')
+         RETURNING *`,
+        [ageBand, consentStatus, userId]
+      );
+      if (res.rows.length === 0) return null;
+      return this.mapUserRow(res.rows[0]);
+    }
+    const idx = this.inMemoryDb.users.findIndex((u) => u.id === userId);
+    if (idx === -1) return null;
+    const current = this.inMemoryDb.users[idx];
+    if ((current.ageBand || 'UNVERIFIED') !== 'UNVERIFIED') {
+      return null;
+    }
+    const updated: User = {
+      ...current,
+      ageBand,
+      consentStatus,
+      updatedAt: new Date(),
+    };
+    this.inMemoryDb.users[idx] = updated;
+    this.storage.persist(this.inMemoryDb);
+    return updated;
+  }
+
+  public async createGuardianConsent(data: {
+    userId: string;
+    guardianEmailHash: string;
+    consentTokenHash: string;
+    withdrawalTokenHash: string;
+    expiresAt: Date;
+  }): Promise<GuardianConsentRecord> {
+    const now = new Date();
+    const record: GuardianConsentRecord = {
+      id: 'gc_' + Math.random().toString(36).substring(2) + Date.now().toString(36),
+      userId: data.userId,
+      guardianEmailHash: data.guardianEmailHash,
+      consentTokenHash: data.consentTokenHash,
+      withdrawalTokenHash: data.withdrawalTokenHash,
+      status: 'PENDING_EMAIL',
+      emailConfirmedAt: null,
+      adultVerifiedAt: null,
+      relationshipConfirmedAt: null,
+      verificationProvider: null,
+      verificationProviderRef: null,
+      expiresAt: data.expiresAt,
+      approvedAt: null,
+      withdrawnAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      await pool.query(
+        `INSERT INTO guardian_consents (id, user_id, guardian_email_hash, consent_token_hash, withdrawal_token_hash, status, expires_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          record.id,
+          record.userId,
+          record.guardianEmailHash,
+          record.consentTokenHash,
+          record.withdrawalTokenHash,
+          record.status,
+          record.expiresAt,
+          record.createdAt,
+          record.updatedAt,
+        ]
+      );
+      return record;
+    }
+
+    if (!this.inMemoryDb.guardianConsents) {
+      this.inMemoryDb.guardianConsents = [];
+    }
+    this.inMemoryDb.guardianConsents.push(record);
+    this.storage.persist(this.inMemoryDb);
+    return record;
+  }
+
+  public async findGuardianConsentByTokenHash(tokenHash: string): Promise<GuardianConsentRecord | null> {
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      const res = await pool.query(
+        `SELECT * FROM guardian_consents WHERE consent_token_hash = $1 LIMIT 1`,
+        [tokenHash]
+      );
+      return res.rows.length ? this.mapGuardianConsentRow(res.rows[0]) : null;
+    }
+    return (
+      this.inMemoryDb.guardianConsents?.find((c) => c.consentTokenHash === tokenHash) || null
+    );
+  }
+
+  public async findGuardianConsentByWithdrawalTokenHash(
+    tokenHash: string
+  ): Promise<GuardianConsentRecord | null> {
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      const res = await pool.query(
+        `SELECT * FROM guardian_consents WHERE withdrawal_token_hash = $1 LIMIT 1`,
+        [tokenHash]
+      );
+      return res.rows.length ? this.mapGuardianConsentRow(res.rows[0]) : null;
+    }
+    return (
+      this.inMemoryDb.guardianConsents?.find((c) => c.withdrawalTokenHash === tokenHash) || null
+    );
+  }
+
+  public async findLatestGuardianConsentByUserId(
+    userId: string
+  ): Promise<GuardianConsentRecord | null> {
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      const res = await pool.query(
+        `SELECT * FROM guardian_consents WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`,
+        [userId]
+      );
+      return res.rows.length ? this.mapGuardianConsentRow(res.rows[0]) : null;
+    }
+    const matches = (this.inMemoryDb.guardianConsents || []).filter((c) => c.userId === userId);
+    return matches.length ? matches[matches.length - 1] : null;
+  }
+
+  public async updateGuardianConsent(
+    id: string,
+    patch: Partial<GuardianConsentRecord>
+  ): Promise<GuardianConsentRecord | null> {
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      const existingRes = await pool.query(`SELECT * FROM guardian_consents WHERE id = $1 LIMIT 1`, [
+        id,
+      ]);
+      if (existingRes.rows.length === 0) return null;
+      const current = this.mapGuardianConsentRow(existingRes.rows[0]);
+      const updated: GuardianConsentRecord = { ...current, ...patch, updatedAt: new Date() };
+      await pool.query(
+        `UPDATE guardian_consents
+         SET status = $1, email_confirmed_at = $2, adult_verified_at = $3,
+             relationship_confirmed_at = $4, verification_provider = $5,
+             verification_provider_ref = $6, approved_at = $7, withdrawn_at = $8,
+             updated_at = $9
+         WHERE id = $10`,
+        [
+          updated.status,
+          updated.emailConfirmedAt,
+          updated.adultVerifiedAt,
+          updated.relationshipConfirmedAt,
+          updated.verificationProvider,
+          updated.verificationProviderRef,
+          updated.approvedAt,
+          updated.withdrawnAt,
+          updated.updatedAt,
+          id,
+        ]
+      );
+      return updated;
+    }
+
+    const list = this.inMemoryDb.guardianConsents || [];
+    const idx = list.findIndex((c) => c.id === id);
+    if (idx === -1) return null;
+    list[idx] = { ...list[idx], ...patch, updatedAt: new Date() };
+    this.storage.persist(this.inMemoryDb);
+    return list[idx];
+  }
+
+  public async recordGuardianConsentAuditLog(data: {
+    userId: string;
+    consentId?: string | null;
+    eventType: string;
+    metadata?: Record<string, unknown> | null;
+  }): Promise<GuardianConsentAuditLog> {
+    const entry: GuardianConsentAuditLog = {
+      id: 'gcal_' + Math.random().toString(36).substring(2) + Date.now().toString(36),
+      userId: data.userId,
+      consentId: data.consentId ?? null,
+      eventType: data.eventType,
+      metadata: data.metadata ?? null,
+      createdAt: new Date(),
+    };
+    const pool = this.getPool();
+    if (this.isConnected() && pool) {
+      await pool.query(
+        `INSERT INTO guardian_consent_audit_logs (id, user_id, consent_id, event_type, metadata, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          entry.id,
+          entry.userId,
+          entry.consentId,
+          entry.eventType,
+          entry.metadata ? JSON.stringify(entry.metadata) : null,
+          entry.createdAt,
+        ]
+      );
+      return entry;
+    }
+    if (!this.inMemoryDb.guardianConsentAuditLogs) {
+      this.inMemoryDb.guardianConsentAuditLogs = [];
+    }
+    this.inMemoryDb.guardianConsentAuditLogs.push(entry);
+    this.storage.persist(this.inMemoryDb);
+    return entry;
+  }
+
+  private mapGuardianConsentRow(r: any): GuardianConsentRecord {
+    return {
+      id: r.id,
+      userId: r.user_id,
+      guardianEmailHash: r.guardian_email_hash,
+      consentTokenHash: r.consent_token_hash,
+      withdrawalTokenHash: r.withdrawal_token_hash,
+      status: r.status,
+      emailConfirmedAt: r.email_confirmed_at,
+      adultVerifiedAt: r.adult_verified_at,
+      relationshipConfirmedAt: r.relationship_confirmed_at,
+      verificationProvider: r.verification_provider,
+      verificationProviderRef: r.verification_provider_ref,
+      expiresAt: r.expires_at,
+      approvedAt: r.approved_at,
+      withdrawnAt: r.withdrawn_at,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
   private mapUserRow(r: any): User {
     return {
       id: r.id,
@@ -373,6 +641,8 @@ export class UserRepository {
       resetToken: r.reset_token,
       resetTokenExpiry: r.reset_token_expiry,
       role: r.role,
+      ageBand: r.age_band || 'UNVERIFIED',
+      consentStatus: r.consent_status || 'NOT_REQUIRED',
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     };

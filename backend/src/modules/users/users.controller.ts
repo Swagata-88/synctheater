@@ -1,6 +1,6 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
-import { authenticate, AuthenticatedRequest } from '../auth/auth.middleware';
+import { authenticate, AuthenticatedRequest, requireEligibleConsent } from '../auth/auth.middleware';
 import { db } from '../../database';
 
 export const usersRouter = Router();
@@ -24,7 +24,7 @@ const updatePreferencesSchema = z.object({
 });
 
 // PATCH /api/users/profile
-usersRouter.patch('/profile', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+usersRouter.patch('/profile', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const validated = updateProfileSchema.parse(req.body);
     const userId = req.user!.userId;
@@ -59,7 +59,7 @@ usersRouter.patch('/profile', authenticate, async (req: AuthenticatedRequest, re
 });
 
 // PATCH /api/users/preferences
-usersRouter.patch('/preferences', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+usersRouter.patch('/preferences', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const validated = updatePreferencesSchema.parse(req.body);
     const userId = req.user!.userId;

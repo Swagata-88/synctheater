@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
 import { liveKitService } from './livekit.service';
-import { authenticate, AuthenticatedRequest } from '../auth/auth.middleware';
+import { authenticate, AuthenticatedRequest, requireEligibleConsent } from '../auth/auth.middleware';
 import { db } from '../../database';
 
 export const livekitRouter = Router();
@@ -11,7 +11,7 @@ const tokenQuerySchema = z.object({
 });
 
 // GET /api/livekit/token
-livekitRouter.get('/token', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+livekitRouter.get('/token', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const validated = tokenQuerySchema.parse(req.query);
     const user = req.user!;

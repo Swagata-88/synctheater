@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { roomsService } from './rooms.service';
-import { authenticate, AuthenticatedRequest } from '../auth/auth.middleware';
+import { authenticate, AuthenticatedRequest, requireEligibleConsent } from '../auth/auth.middleware';
 import { kickUserFromRoom } from '../../realtime/socket.gateway';
 
 export const roomsRouter = Router();
@@ -26,7 +26,7 @@ const createInvitationSchema = z.object({
 });
 
 // GET /api/rooms/my - List private rooms the authenticated user owns or belongs to
-roomsRouter.get('/my', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.get('/my', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const rooms = await roomsService.listUserRooms(req.user!.userId);
     return res.json({ success: true, rooms });
@@ -50,7 +50,7 @@ roomsRouter.get('/public', async (req: Request, res: Response) => {
 });
 
 // POST /api/rooms - Create a new private watch room
-roomsRouter.post('/', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const validated = createRoomSchema.parse(req.body);
 
@@ -82,7 +82,7 @@ roomsRouter.post('/', authenticate, async (req: AuthenticatedRequest, res: Respo
 });
 
 // POST /api/rooms/:slug/invitations - Generate a cryptographically secure invitation token
-roomsRouter.post('/:slug/invitations', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/invitations', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const validated = createInvitationSchema.parse(req.body || {});
     const invitation = await roomsService.createInvitation(
@@ -104,7 +104,7 @@ roomsRouter.post('/:slug/invitations', authenticate, async (req: AuthenticatedRe
 });
 
 // GET /api/rooms/:slug/invitations - List invitations for a room (Owner/Mod only)
-roomsRouter.get('/:slug/invitations', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.get('/:slug/invitations', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const invitations = await roomsService.listInvitations(req.params.slug, req.user!.userId);
     return res.json({ success: true, invitations });
@@ -114,7 +114,7 @@ roomsRouter.get('/:slug/invitations', authenticate, async (req: AuthenticatedReq
 });
 
 // DELETE /api/rooms/:slug/invitations/:token - Revoke an invitation token
-roomsRouter.delete('/:slug/invitations/:token', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.delete('/:slug/invitations/:token', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     await roomsService.revokeInvitation(req.params.slug, req.user!.userId, req.params.token);
     return res.json({ success: true, message: 'Invitation token revoked successfully.' });
@@ -124,7 +124,7 @@ roomsRouter.delete('/:slug/invitations/:token', authenticate, async (req: Authen
 });
 
 // POST /api/rooms/:slug/validate-invite - Validate an invitation token before joining
-roomsRouter.post('/:slug/validate-invite', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/validate-invite', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { inviteToken } = req.body;
     if (!inviteToken) {
@@ -147,7 +147,7 @@ roomsRouter.post('/:slug/validate-invite', authenticate, async (req: Authenticat
 });
 
 // GET /api/rooms/:slug - Fetch room details with private authorization enforcement
-roomsRouter.get('/:slug', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.get('/:slug', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const inviteToken = typeof req.query.invite === 'string' ? req.query.invite : undefined;
     const data = await roomsService.getRoomBySlug(req.params.slug, req.user!.userId, inviteToken);
@@ -182,7 +182,7 @@ roomsRouter.get('/:slug', authenticate, async (req: AuthenticatedRequest, res: R
 });
 
 // POST /api/rooms/:slug/join - Join a private room with invitation authorization
-roomsRouter.post('/:slug/join', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/join', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const validated = joinRoomSchema.parse(req.body || {});
     const result = await roomsService.joinRoom(req.params.slug, req.user!.userId, {
@@ -204,7 +204,7 @@ roomsRouter.post('/:slug/join', authenticate, async (req: AuthenticatedRequest, 
 });
 
 // POST /api/rooms/:slug/leave
-roomsRouter.post('/:slug/leave', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/leave', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     await roomsService.leaveRoom(req.params.slug, req.user!.userId);
     return res.json({ success: true, message: 'Left room successfully.' });
@@ -214,7 +214,7 @@ roomsRouter.post('/:slug/leave', authenticate, async (req: AuthenticatedRequest,
 });
 
 // POST /api/rooms/:slug/kick
-roomsRouter.post('/:slug/kick', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/kick', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { targetUserId, reason } = req.body;
     if (!targetUserId) {
@@ -229,7 +229,7 @@ roomsRouter.post('/:slug/kick', authenticate, async (req: AuthenticatedRequest, 
 });
 
 // POST /api/rooms/:slug/transfer-owner
-roomsRouter.post('/:slug/transfer-owner', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/transfer-owner', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { newOwnerId } = req.body;
     if (!newOwnerId) {
@@ -243,7 +243,7 @@ roomsRouter.post('/:slug/transfer-owner', authenticate, async (req: Authenticate
 });
 
 // POST /api/rooms/:slug/transfer-host - Voluntary host privileges transfer (Host only)
-roomsRouter.post('/:slug/transfer-host', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/transfer-host', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { newHostId } = req.body || {};
     if (!newHostId || typeof newHostId !== 'string') {
@@ -271,7 +271,7 @@ roomsRouter.post('/:slug/transfer-host', authenticate, async (req: Authenticated
 });
 
 // POST /api/rooms/:slug/end - End room lifecycle and finalize watch session (Host only)
-roomsRouter.post('/:slug/end', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+roomsRouter.post('/:slug/end', authenticate, requireEligibleConsent, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const result = await roomsService.endRoom(req.params.slug, req.user!.userId);
     return res.json(result);
